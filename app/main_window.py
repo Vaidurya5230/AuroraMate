@@ -405,6 +405,9 @@ class MainWindow(QMainWindow):
         self._canvas.set_tool(tool)
         for t, btn in self._tool_buttons.items():
             btn.setChecked(t == tool)
+        # 选中任何蒙版工具时自动打开蒙版预览，方便看到涂在哪里
+        if tool != PhotoCanvas.TOOL_NONE and not self._show_mask_button.isChecked():
+            self._show_mask_button.setChecked(True)
 
     def _clear_mask(self):
         self._canvas.set_mask(None)
@@ -623,10 +626,13 @@ class MainWindow(QMainWindow):
         self._histogram.set_tones(0, 0, 0)
 
     def _reset(self):
+        # 归零所有调整：五项滑块 + 直方图色调 + 局部亮度 + 蒙版
+        self._reset_sliders()
         self._local_slider.setValue(0)
+        self._local_label.setText("局部亮度: 0")
         self._canvas.set_mask(None)
-        self._snapshot("重置全部")
-        self._apply_state(self._history[self._history_index])
+        self._snapshot("重置全部", force=True)
+        self._render()
         self.statusBar().showMessage("已重置所有调整（可 Ctrl+Z 撤销）")
 
     def _show_original(self):

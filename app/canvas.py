@@ -9,7 +9,7 @@
 import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
-from PySide6.QtWidgets import QLabel
+from PySide6.QtWidgets import QLabel, QSizePolicy
 
 from engine.image_io import to_bytes
 from engine.mask import linear_gradient_mask, paint_on_mask, radial_gradient_mask
@@ -35,6 +35,10 @@ class PhotoCanvas(QLabel):
         self.setAlignment(Qt.AlignCenter)
         self.setStyleSheet("background: #2b2b2b;")
         self.setMouseTracking(True)
+        # 让画布可被布局压缩：QLabel 设大图后 sizeHint 很大，
+        # 不设置这个会把下方直方图挤出可视区域
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setMinimumSize(1, 1)
 
         self._pixmap = None
         self._image_size = None
@@ -145,12 +149,18 @@ class PhotoCanvas(QLabel):
         return [x, y, w, h]
 
     def _hit_handle(self, pos):
-        """判断鼠标点在裁剪框的哪个手柄上。"""
-        if self._crop_box is None:
+        """判断鼠标点在裁剪框的哪个手柄上。
+
+        命中半径按屏幕像素换算：高分辨率图缩小时，
+        固定图片像素会导致手柄在屏幕上只有几像素、根本点不中。
+        """
+        if self._crop_box is None or self._display_rect is None:
             return None
         x, y, w, h = self._crop_box
         ex, ey = x + w, y + h
-        r = self.HANDLE
+        # 12 屏幕像素换算成图片像素的命中半径
+        dx, dy, dw, dh = self._display_rect
+        r = max(self.HANDLE, int(12 * self._image_size[0] / max(dw, 1)))
         corners = {
             "nw": (x, y), "ne": (ex, y), "sw": (x, ey), "se": (ex, ey),
         }
@@ -229,20 +239,23 @@ class PhotoCanvas(QLabel):
         sx = dw / self._image_size[0]
         sy = dh / self._image_size[1]
 
-        # 蒙版叠加
+        # 蒙版叠加：必须用蒙版自身尺寸算缩放比（拖动低清预览时，
+        # 显示图尺寸和蒙版尺寸不同，用显示图尺寸会错位）
         if self._show_mask and self._mask is not None:
-            step = max(1, int(self._image_size[0] / 300))
-            h, w = self._mask.shape
-            for py in range(0, h, step):
-                for px in range(0, w, step):
+            mh, mw = self._mask.shape
+            msx = dw / mw
+            msy = dh / mh
+            step = max(1, int(mw / 300))
+            for py in range(0, mh, step):
+                for px in range(0, mw, step):
                     v = float(self._mask[py, px])
                     if v < 0.05:
                         continue
                     painter.setPen(Qt.NoPen)
                     painter.setBrush(QBrush(QColor(255, 60, 60, int(v * 110))))
                     painter.drawRect(
-                        int(dx + px * sx), int(dy + py * sy),
-                        int(np.ceil(step * sx)), int(np.ceil(step * sy)),
+                        int(dx + px * msx), int(dy + py * msy),
+                        int(np.ceil(step * msx)), int(np.ceil(step * msy)),
                     )
 
         # 裁剪框：外部压暗 + 框线 + 三分线

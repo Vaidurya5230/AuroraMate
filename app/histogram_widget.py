@@ -23,7 +23,7 @@ class HistogramWidget(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumHeight(140)
+        self.setFixedHeight(150)
         self.setMouseTracking(True)
         self._hist = None  # 形状 (3, 256)
         self._tones = [0, 0, 0]  # 阴影、中间调、高光
