@@ -40,7 +40,8 @@ class PhotoCanvas(QLabel):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMinimumSize(1, 1)
 
-        self._pixmap = None
+        self._pixmap = None       # 原始尺寸图
+        self._scaled_pixmap = None  # 缩放到控件后的图（叠加绘制的基准）
         self._image_size = None
         self._display_rect = None
         self._mask = None
@@ -72,6 +73,7 @@ class PhotoCanvas(QLabel):
         qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
         self._pixmap = QPixmap.fromImage(qimage)
         self._rescale()
+        self._refresh_display()
 
     def set_mask(self, mask):
         self._mask = None if mask is None else np.array(mask, dtype=np.float32)
@@ -158,9 +160,9 @@ class PhotoCanvas(QLabel):
             return None
         x, y, w, h = self._crop_box
         ex, ey = x + w, y + h
-        # 12 屏幕像素换算成图片像素的命中半径
+        # 16 屏幕像素换算成图片像素的命中半径，四角更容易抓
         dx, dy, dw, dh = self._display_rect
-        r = max(self.HANDLE, int(12 * self._image_size[0] / max(dw, 1)))
+        r = max(self.HANDLE, int(16 * self._image_size[0] / max(dw, 1)))
         corners = {
             "nw": (x, y), "ne": (ex, y), "sw": (x, ey), "se": (ex, ey),
         }
@@ -227,24 +229,32 @@ class PhotoCanvas(QLabel):
         x = (self.width() - scaled.width()) // 2
         y = (self.height() - scaled.height()) // 2
         self._display_rect = (x, y, scaled.width(), scaled.height())
+        self._scaled_pixmap = scaled  # 记住缩放后的图，叠加绘制必须基于它
+        # 不要在 _rescale 里调 _refresh_display，避免重复缩放；
+        # 有叠加内容时由 set_image/set_mask 等显式触发
         self.setPixmap(scaled)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rescale()
         self._refresh_display()
 
     def _refresh_display(self):
-        if self._pixmap is None:
+        """在缩放后的图上叠加蒙版/裁剪框。画布尺寸 = 控件尺寸，
+        图片贴在 (dx,dy)，所有叠加坐标都是屏幕坐标，避免错位。"""
+        if self._scaled_pixmap is None or self._display_rect is None:
             return
-        base = self._pixmap.copy()
-        painter = QPainter(base)
         dx, dy, dw, dh = self._display_rect
-        sx = dw / self._image_size[0]
-        sy = dh / self._image_size[1]
+        # 画布大小的底图，深色背景（图片外的留白）
+        base = QPixmap(self.size())
+        base.fill(QColor("#2b2b2b"))
+        painter = QPainter(base)
+        painter.drawPixmap(dx, dy, self._scaled_pixmap)
 
-        # 蒙版叠加：必须用蒙版自身尺寸算缩放比（拖动低清预览时，
-        # 显示图尺寸和蒙版尺寸不同，用显示图尺寸会错位）
+        # 蒙版叠加：按蒙版自身尺寸换算到屏幕（低清预览时尺寸与显示图不同）
         if self._show_mask and self._mask is not None:
             mh, mw = self._mask.shape
-            msx = dw / mw
-            msy = dh / mh
+            msx, msy = dw / mw, dh / mh
             step = max(1, int(mw / 300))
             for py in range(0, mh, step):
                 for px in range(0, mw, step):
@@ -255,22 +265,21 @@ class PhotoCanvas(QLabel):
                     painter.setBrush(QBrush(QColor(255, 60, 60, int(v * 110))))
                     painter.drawRect(
                         int(dx + px * msx), int(dy + py * msy),
-                        int(np.ceil(step * msx)), int(np.ceil(step * msy)),
+                        int(np.ceil(step * msx)) + 1, int(np.ceil(step * msy)) + 1,
                     )
 
-        # 裁剪框：外部压暗 + 框线 + 三分线
+        # 裁剪框：外部压暗 + 框线 + 三分线（坐标相对显示图）
         if self._crop_mode and self._crop_box is not None:
             cx, cy, cw, ch = self._crop_box
+            sx, sy = dw / self._image_size[0], dh / self._image_size[1]
             rx, ry = int(dx + cx * sx), int(dy + cy * sy)
             rw, rh = int(cw * sx), int(ch * sy)
-            shade = QColor(0, 0, 0, 130)
             painter.setPen(Qt.NoPen)
-            painter.setBrush(QBrush(shade))
-            painter.drawRect(dx, dy, rx - dx, dh)              # 左
-            painter.drawRect(rx + rw, dy, dx + dw - rx - rw, dh)  # 右
-            painter.drawRect(rx, dy, rw, ry - dy)              # 上
-            painter.drawRect(rx, ry + rh, rw, dy + dh - ry - rh)  # 下
-
+            painter.setBrush(QBrush(QColor(0, 0, 0, 130)))
+            painter.drawRect(dx, dy, max(0, rx - dx), dh)                    # 左
+            painter.drawRect(rx + rw, dy, max(0, dx + dw - rx - rw), dh)     # 右
+            painter.drawRect(rx, dy, rw, max(0, ry - dy))                    # 上
+            painter.drawRect(rx, ry + rh, rw, max(0, dy + dh - ry - rh))     # 下
             painter.setPen(QPen(QColor(255, 255, 255, 230), 2))
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(rx, ry, rw, rh)
@@ -278,7 +287,6 @@ class PhotoCanvas(QLabel):
             for i in (1, 2):
                 painter.drawLine(rx + rw * i // 3, ry, rx + rw * i // 3, ry + rh)
                 painter.drawLine(rx, ry + rh * i // 3, rx + rw, ry + rh * i // 3)
-            # 四角手柄
             painter.setPen(QPen(QColor(255, 200, 80), 3))
             for hx, hy in [(rx, ry), (rx + rw, ry), (rx, ry + rh), (rx + rw, ry + rh)]:
                 painter.drawLine(hx - 6, hy, hx + 6, hy)

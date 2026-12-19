@@ -6,6 +6,7 @@ import numpy as np
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QComboBox,
     QFileDialog,
@@ -472,6 +473,13 @@ class MainWindow(QMainWindow):
                 box = (0, 0, self._original.width, self._original.height)
             else:
                 box = fit_ratio_box(self._original.size, *ratio)
+            # 默认留 12% 边距，四周都有空间可移动/拉伸，避免一进来框就顶死边界
+            px = int(box[2] * 0.12)
+            py = int(box[3] * 0.12)
+            box = (
+                box[0] + px, box[1] + py,
+                max(20, box[2] - 2 * px), max(20, box[3] - 2 * py),
+            )
             self._canvas.start_crop(box, ratio)
             self.statusBar().showMessage("裁剪模式：拖动框或四角调整，选好比例后点“应用裁剪”")
         else:
