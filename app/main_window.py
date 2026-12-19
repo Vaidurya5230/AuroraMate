@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -70,9 +70,17 @@ class MainWindow(QMainWindow):
         self.resize(1180, 720)
 
         self._original = None       # 预览图（界面处理用，长边受限）
+        self._original_fast = None  # 拖动时用的低清预览图（长边更小，保证流畅）
         self._original_full = None  # 原始全分辨率图（保存时用）
         self._current = None
         self._comparing = False
+        self._interacting = False   # 是否正在拖动（决定用低清还是高清预览）
+
+        # 拖动节流：把连续的 valueChanged 合并，避免每格都渲染
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(40)  # 40ms 内的多次请求合并为一次
+        self._render_timer.timeout.connect(self._render)
 
         self._history = [HistoryStep(ZERO_STATE, 0, None, "原始状态")]
         self._history_index = 0
@@ -278,8 +286,12 @@ class MainWindow(QMainWindow):
 
     def _on_slider_pressed(self):
         self._drag_start = self._current_state()
+        self._interacting = True
 
     def _on_slider_released(self):
+        self._interacting = False
+        self._render_timer.stop()
+        self._render()  # 松手用高清重绘
         current = self._current_state()
         if self._drag_start is not None and self._drag_start != current:
             self._snapshot(self._describe_change(self._drag_start, current))
@@ -287,11 +299,15 @@ class MainWindow(QMainWindow):
 
     def _on_tone_drag_started(self):
         self._drag_start = self._current_state()
+        self._interacting = True
 
     def _on_tones_changed(self, shadows, midtones, highlights):
-        self._render()
+        self._request_render()
 
     def _on_tone_drag_finished(self):
+        self._interacting = False
+        self._render_timer.stop()
+        self._render()
         current = self._current_state()
         if self._drag_start is not None and self._drag_start != current:
             self._snapshot(self._describe_change(self._drag_start, current))
@@ -299,16 +315,23 @@ class MainWindow(QMainWindow):
 
     def _on_local_changed(self, value):
         self._local_label.setText(f"局部亮度: {value}")
-        self._render()
+        if self._interacting:
+            self._request_render()
+        else:
+            self._render()
 
     def _on_mask_drag_started(self):
+        self._interacting = True
         m = self._canvas.mask()
         self._mask_drag_snapshot = None if m is None else m.copy()
 
     def _on_mask_changed(self):
-        self._render()
+        self._request_render()
 
     def _on_mask_drag_finished(self):
+        self._interacting = False
+        self._render_timer.stop()
+        self._render()
         tool = self._current_tool_name()
         snapshot = self._mask_drag_snapshot
         cur_mask = self._canvas.mask()
@@ -391,6 +414,9 @@ class MainWindow(QMainWindow):
 
         # 大图用预览图编辑，避免每次调整都在全分辨率上运算导致卡顿/闪退
         self._original = make_preview(self._original_full)
+        # 拖动时用的低清版：长边 700，渲染快约 4 倍，松手后恢复高清
+        self._original_fast = make_preview(self._original_full, max_edge=700)
+        self._interacting = False
         is_preview = needs_preview(self._original_full)
 
         self._reset_sliders()
@@ -478,7 +504,10 @@ class MainWindow(QMainWindow):
             if sender is self._sliders[key]:
                 self._labels[key].setText(str(value))
                 break
-        self._render()
+        if self._interacting:
+            self._request_render()  # 拖动中：节流 + 低清
+        else:
+            self._render()          # 代码设值（重置/撤销）：直接高清
 
     def _apply_adjustments(self, base, mask):
         """把当前的调整参数应用到给定图像，返回调整后的图。
@@ -500,11 +529,28 @@ class MainWindow(QMainWindow):
             result = apply_mask(result, locally_adjusted, mask)
         return result
 
+    def _request_render(self):
+        """拖动中请求重绘：用定时器合并连续请求，避免每格都渲染。"""
+        self._render_timer.start(40)  # 40ms 内只渲染一次
+
     def _render(self):
-        """在预览图上应用调整并显示。"""
+        """在预览图上应用调整并显示。拖动中用低清图保证流畅。"""
         if self._original is None:
             return
-        self._current = self._apply_adjustments(self._original, self._canvas.mask())
+        # 拖动时用低清图（快 4 倍），松手/静态时用高清预览
+        base = self._original_fast if self._interacting else self._original
+        if base is None:
+            base = self._original
+
+        mask = self._canvas.mask()
+        # 低清图的蒙版要按比例缩小，尺寸才匹配
+        if self._interacting and mask is not None and base.size != self._original.size:
+            from PIL import Image as PILImage
+            mask_img = PILImage.fromarray((np.clip(mask, 0, 1) * 255).astype(np.uint8), "L")
+            mask_img = mask_img.resize(base.size, PILImage.BILINEAR)
+            mask = np.asarray(mask_img).astype(np.float32) / 255.0
+
+        self._current = self._apply_adjustments(base, mask)
         if not self._comparing:
             self._canvas.set_image(self._current)
             self._histogram.set_image(self._current)
