@@ -73,4 +73,4 @@ Python 3.13 · PySide6 (Qt) · Pillow · NumPy · PyInstaller
 
 ## License
 
-This project is for learning and personal use.
+This project is licensed under the [MIT License](LICENSE). You are free to use, modify, and distribute it commercially, provided you retain the copyright notice.
