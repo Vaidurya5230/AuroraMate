@@ -28,6 +28,7 @@ samples/mask_sample.png
 samples/push_curl.sh
 samples/push_via_api.py
 samples/push_license.sh
+samples/push_all.sh
 
 # IDE / 编辑器
 .vscode/
