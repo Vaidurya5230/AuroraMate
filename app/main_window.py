@@ -1,0 +1,513 @@
+"""主窗口（app 层）：界面组装与交互逻辑。"""
+
+from dataclasses import dataclass
+
+import numpy as np
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from engine.adjust import (
+    adjust_brightness,
+    adjust_contrast,
+    adjust_saturation,
+    adjust_sharpness,
+    adjust_temperature,
+    adjust_tones,
+)
+from engine.image_io import load_rgb, save_image
+from engine.mask import apply_mask
+from engine.preview import make_preview, needs_preview
+
+from .canvas import PhotoCanvas
+from .histogram_widget import HistogramWidget
+
+ADJUSTMENTS = (
+    ("亮度", "brightness", -255, 255),
+    ("对比度", "contrast", -100, 100),
+    ("饱和度", "saturation", -100, 100),
+    ("色温", "temperature", -100, 100),
+    ("锐化", "sharpness", -100, 100),
+)
+TONE_LABELS = ("阴影", "中间调", "高光")
+ZERO_STATE = (0, 0, 0, 0, 0, 0, 0, 0)
+
+TOOLS = (
+    ("关闭", PhotoCanvas.TOOL_NONE),
+    ("线性", PhotoCanvas.TOOL_LINEAR),
+    ("径向", PhotoCanvas.TOOL_RADIAL),
+    ("画笔", PhotoCanvas.TOOL_BRUSH),
+    ("橡皮", PhotoCanvas.TOOL_ERASER),
+)
+
+
+@dataclass
+class HistoryStep:
+    """一步历史：滑块状态 + 局部亮度 + 蒙版副本 + 描述。"""
+
+    state: tuple
+    local: int
+    mask: object  # numpy 数组副本或 None
+    label: str
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("AuroraMate")
+        self.resize(1180, 720)
+
+        self._original = None       # 预览图（界面处理用，长边受限）
+        self._original_full = None  # 原始全分辨率图（保存时用）
+        self._current = None
+        self._comparing = False
+
+        self._history = [HistoryStep(ZERO_STATE, 0, None, "原始状态")]
+        self._history_index = 0
+        self._drag_start = None  # 滑块拖拽起点（数值）
+        self._mask_drag_snapshot = None  # 蒙版拖拽前的副本
+
+        # 右侧：画布 + 直方图
+        self._canvas = PhotoCanvas()
+        self._canvas.setText("还没打开照片\n用菜单 文件 → 打开 选一张图")
+        self._canvas.maskDragStarted.connect(self._on_mask_drag_started)
+        self._canvas.maskChanged.connect(self._on_mask_changed)
+        self._canvas.maskDragFinished.connect(self._on_mask_drag_finished)
+        self._histogram = HistogramWidget()
+        self._histogram.tonesChanged.connect(self._on_tones_changed)
+        self._histogram.dragStarted.connect(self._on_tone_drag_started)
+        self._histogram.dragFinished.connect(self._on_tone_drag_finished)
+
+        right = QVBoxLayout()
+        right.addWidget(self._canvas, stretch=1)
+        right.addWidget(self._histogram)
+
+        # 左侧面板
+        panel = QVBoxLayout()
+        panel.addWidget(QLabel("调整"))
+        self._sliders = {}
+        self._labels = {}
+        for _name, key, low, high in ADJUSTMENTS:
+            self._sliders[key] = self._make_slider(low, high)
+            self._labels[key] = QLabel("0")
+            panel.addLayout(self._slider_row(_name, self._sliders[key], self._labels[key]))
+
+        self._reset_button = QPushButton("重置")
+        self._reset_button.setToolTip("把所有调整恢复到原始状态")
+        self._reset_button.clicked.connect(self._reset)
+        self._compare_button = QPushButton("按住看原图")
+        self._compare_button.pressed.connect(self._show_original)
+        self._compare_button.released.connect(self._show_adjusted)
+        panel.addWidget(self._reset_button)
+        panel.addWidget(self._compare_button)
+
+        # 局部调整工具区
+        panel.addWidget(QLabel("局部调整（蒙版）"))
+        self._tool_group = QButtonGroup()
+        self._tool_buttons = {}
+        tool_row = QHBoxLayout()
+        for name, tool in TOOLS:
+            btn = QPushButton(name)
+            btn.setCheckable(True)
+            btn.setChecked(tool == PhotoCanvas.TOOL_NONE)
+            btn.clicked.connect(lambda checked, t=tool: self._select_tool(t))
+            self._tool_group.addButton(btn)
+            self._tool_buttons[tool] = btn
+            tool_row.addWidget(btn)
+        panel.addLayout(tool_row)
+
+        self._local_slider = QSlider(Qt.Horizontal)
+        self._local_slider.setRange(-255, 255)
+        self._local_slider.setValue(0)
+        self._local_slider.valueChanged.connect(self._on_local_changed)
+        self._local_label = QLabel("局部亮度: 0")
+        panel.addLayout(self._slider_row("局部亮度", self._local_slider, self._local_label))
+
+        self._brush_slider = QSlider(Qt.Horizontal)
+        self._brush_slider.setRange(5, 150)
+        self._brush_slider.setValue(40)
+        self._brush_slider.valueChanged.connect(
+            lambda v: self._canvas.set_brush_size(v))
+        self._brush_label = QLabel("笔刷: 40")
+        self._brush_slider.valueChanged.connect(
+            lambda v: self._brush_label.setText(f"笔刷: {v}"))
+        panel.addLayout(self._slider_row("笔刷大小", self._brush_slider, self._brush_label))
+
+        mask_row = QHBoxLayout()
+        self._show_mask_button = QPushButton("显示蒙版")
+        self._show_mask_button.setCheckable(True)
+        self._show_mask_button.toggled.connect(self._canvas.set_show_mask)
+        self._clear_mask_button = QPushButton("清除蒙版")
+        self._clear_mask_button.clicked.connect(self._clear_mask)
+        mask_row.addWidget(self._show_mask_button)
+        mask_row.addWidget(self._clear_mask_button)
+        panel.addLayout(mask_row)
+
+        panel.addWidget(QLabel("历史步骤"))
+        self._history_list = QListWidget()
+        self._history_list.setMaximumHeight(130)
+        self._history_list.currentRowChanged.connect(self._on_history_clicked)
+        panel.addWidget(self._history_list)
+        panel.addStretch()
+
+        panel_widget = QWidget()
+        panel_widget.setLayout(panel)
+        panel_widget.setMaximumWidth(260)
+
+        layout = QHBoxLayout()
+        layout.addWidget(panel_widget)
+        layout.addLayout(right, stretch=1)
+        container = QWidget()
+        container.setLayout(layout)
+        self.setCentralWidget(container)
+
+        self._create_menu()
+        self._update_history_actions()
+        self._refresh_history_list()
+        self.statusBar().showMessage("就绪")
+
+    def _make_slider(self, low, high):
+        slider = QSlider(Qt.Horizontal)
+        slider.setRange(low, high)
+        slider.setValue(0)
+        slider.valueChanged.connect(self._on_adjust)
+        slider.sliderPressed.connect(self._on_slider_pressed)
+        slider.sliderReleased.connect(self._on_slider_released)
+        return slider
+
+    def _slider_row(self, name, slider, value_label):
+        row = QVBoxLayout()
+        header = QHBoxLayout()
+        header.addWidget(QLabel(name))
+        header.addStretch()
+        header.addWidget(value_label)
+        row.addLayout(header)
+        row.addWidget(slider)
+        return row
+
+    def _create_menu(self):
+        file_menu = self.menuBar().addMenu("文件")
+        open_action = QAction("打开...", self)
+        open_action.setShortcut("Ctrl+O")
+        open_action.triggered.connect(self._open_image)
+        file_menu.addAction(open_action)
+        save_action = QAction("另存为...", self)
+        save_action.setShortcut("Ctrl+S")
+        save_action.triggered.connect(self._save_image)
+        file_menu.addAction(save_action)
+        quit_action = QAction("退出", self)
+        quit_action.setShortcut("Ctrl+Q")
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+        edit_menu = self.menuBar().addMenu("编辑")
+        self._undo_action = QAction("撤销", self)
+        self._undo_action.setShortcut(QKeySequence.Undo)
+        self._undo_action.triggered.connect(self._undo)
+        edit_menu.addAction(self._undo_action)
+        self._redo_action = QAction("重做", self)
+        self._redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Shift+Z")])
+        self._redo_action.triggered.connect(self._redo)
+        edit_menu.addAction(self._redo_action)
+
+        help_menu = self.menuBar().addMenu("帮助")
+        about_action = QAction("关于 AuroraMate", self)
+        about_action.triggered.connect(self._show_about)
+        help_menu.addAction(about_action)
+
+    # ---------- 全局调整 ----------
+
+    def _current_state(self):
+        sliders = tuple(self._sliders[key].value() for _n, key, _l, _h in ADJUSTMENTS)
+        return sliders + self._histogram.tones()
+
+    @staticmethod
+    def _describe_change(old, new):
+        names = [a[0] for a in ADJUSTMENTS] + list(TONE_LABELS)
+        parts = [f"{name} {after:+d}" for name, before, after in zip(names, old, new) if before != after]
+        return "，".join(parts) if parts else "调整"
+
+    def _snapshot(self, label):
+        """把当前完整状态（滑块+局部亮度+蒙版副本）记为一步历史。"""
+        state = self._current_state()
+        local = self._local_slider.value()
+        mask = None if self._canvas.mask() is None else self._canvas.mask().copy()
+        cur = self._history[self._history_index]
+        if state == cur.state and local == cur.local and self._masks_equal(mask, cur.mask):
+            return
+        self._history = self._history[: self._history_index + 1]
+        self._history.append(HistoryStep(state, local, mask, label))
+        self._history_index = len(self._history) - 1
+        self._update_history_actions()
+        self._refresh_history_list()
+
+    @staticmethod
+    def _masks_equal(a, b):
+        if a is None or b is None:
+            return a is b
+        return a.shape == b.shape and bool(np.array_equal(a, b))
+
+    def _apply_state(self, step):
+        for (_name, key, _low, _high), value in zip(ADJUSTMENTS, step.state[:5]):
+            slider = self._sliders[key]
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+            self._labels[key].setText(str(value))
+        self._histogram.set_tones(*step.state[5:])
+        self._local_slider.blockSignals(True)
+        self._local_slider.setValue(step.local)
+        self._local_slider.blockSignals(False)
+        self._local_label.setText(f"局部亮度: {step.local}")
+        self._canvas.set_mask(step.mask)
+        self._render()
+
+    # ---------- 交互信号 ----------
+
+    def _on_slider_pressed(self):
+        self._drag_start = self._current_state()
+
+    def _on_slider_released(self):
+        current = self._current_state()
+        if self._drag_start is not None and self._drag_start != current:
+            self._snapshot(self._describe_change(self._drag_start, current))
+        self._drag_start = None
+
+    def _on_tone_drag_started(self):
+        self._drag_start = self._current_state()
+
+    def _on_tones_changed(self, shadows, midtones, highlights):
+        self._render()
+
+    def _on_tone_drag_finished(self):
+        current = self._current_state()
+        if self._drag_start is not None and self._drag_start != current:
+            self._snapshot(self._describe_change(self._drag_start, current))
+        self._drag_start = None
+
+    def _on_local_changed(self, value):
+        self._local_label.setText(f"局部亮度: {value}")
+        self._render()
+
+    def _on_mask_drag_started(self):
+        m = self._canvas.mask()
+        self._mask_drag_snapshot = None if m is None else m.copy()
+
+    def _on_mask_changed(self):
+        self._render()
+
+    def _on_mask_drag_finished(self):
+        tool = self._current_tool_name()
+        snapshot = self._mask_drag_snapshot
+        cur_mask = self._canvas.mask()
+        if not self._masks_equal(snapshot, cur_mask):
+            self._snapshot(f"蒙版：{tool}")
+        self._mask_drag_snapshot = None
+
+    def _current_tool_name(self):
+        for name, tool in TOOLS:
+            if tool == PhotoCanvas.TOOL_NONE:
+                continue
+            if self._tool_buttons[tool].isChecked():
+                return name
+        return "画笔"
+
+    def _select_tool(self, tool):
+        self._canvas.set_tool(tool)
+        for t, btn in self._tool_buttons.items():
+            btn.setChecked(t == tool)
+
+    def _clear_mask(self):
+        self._canvas.set_mask(None)
+        self._snapshot("清除蒙版")
+        self._render()
+
+    # ---------- 历史跳转 ----------
+
+    def _undo(self):
+        if self._history_index <= 0:
+            return
+        self._history_index -= 1
+        self._apply_state(self._history[self._history_index])
+        self._after_jump(f"撤销 → 第 {self._history_index + 1}/{len(self._history)} 步")
+
+    def _redo(self):
+        if self._history_index >= len(self._history) - 1:
+            return
+        self._history_index += 1
+        self._apply_state(self._history[self._history_index])
+        self._after_jump(f"重做 → 第 {self._history_index + 1}/{len(self._history)} 步")
+
+    def _on_history_clicked(self, row):
+        if row < 0 or row == self._history_index:
+            return
+        self._history_index = row
+        self._apply_state(self._history[row])
+        self._after_jump(f"跳到第 {row + 1} 步：{self._history[row].label}")
+
+    def _after_jump(self, message):
+        self._update_history_actions()
+        self._refresh_history_list()
+        self.statusBar().showMessage(message)
+
+    def _update_history_actions(self):
+        self._undo_action.setEnabled(self._history_index > 0)
+        self._redo_action.setEnabled(self._history_index < len(self._history) - 1)
+
+    def _refresh_history_list(self):
+        self._history_list.blockSignals(True)
+        self._history_list.clear()
+        for i, step in enumerate(self._history):
+            marker = "▶ " if i == self._history_index else "   "
+            self._history_list.addItem(f"{marker}{i + 1}. {step.label}")
+        self._history_list.setCurrentRow(self._history_index)
+        self._history_list.blockSignals(False)
+
+    # ---------- 文件与渲染 ----------
+
+    def _open_image(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "打开照片", "", "图片文件 (*.png *.jpg *.jpeg *.bmp *.webp);;所有文件 (*)"
+        )
+        if not path:
+            return
+        try:
+            self._original_full = load_rgb(path)
+        except Exception as e:
+            QMessageBox.warning(self, "打开失败", f"无法打开这张图片：\n{e}")
+            return
+
+        # 大图用预览图编辑，避免每次调整都在全分辨率上运算导致卡顿/闪退
+        self._original = make_preview(self._original_full)
+        is_preview = needs_preview(self._original_full)
+
+        self._reset_sliders()
+        self._local_slider.setValue(0)
+        self._canvas.set_mask(None)
+        self._history = [HistoryStep(ZERO_STATE, 0, None, "原始状态")]
+        self._history_index = 0
+        self._update_history_actions()
+        self._refresh_history_list()
+        self._render()
+        fw, fh = self._original_full.size
+        pw, ph = self._original.size
+        self.setWindowTitle(f"AuroraMate - {path.split('/')[-1]}")
+        if is_preview:
+            self.statusBar().showMessage(
+                f"已打开：{fw} × {fh} 像素（编辑预览 {pw} × {ph}，保存时按原尺寸输出）"
+            )
+        else:
+            self.statusBar().showMessage(f"已打开：{fw} × {fh} 像素")
+
+    def _save_image(self):
+        if self._original_full is None:
+            QMessageBox.information(self, "提示", "请先打开一张照片。")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "另存为", "", "PNG 图片 (*.png);;JPEG 图片 (*.jpg)")
+        if not path:
+            return
+        try:
+            self.statusBar().showMessage("正在按原始尺寸输出，请稍候...")
+            QApplication.processEvents()
+
+            # 用全分辨率原图重算，保证画质不损失
+            mask = self._canvas.mask()
+            full_mask = None
+            if mask is not None:
+                from PIL import Image as PILImage
+                fw, fh = self._original_full.size
+                full_mask_img = PILImage.fromarray(
+                    (np.clip(mask, 0, 1) * 255).astype(np.uint8), "L"
+                ).resize((fw, fh), PILImage.BILINEAR)
+                full_mask = np.asarray(full_mask_img).astype(np.float32) / 255.0
+
+            full_result = self._apply_adjustments(self._original_full, full_mask)
+            save_image(full_result, path)
+        except Exception as e:
+            QMessageBox.warning(self, "保存失败", f"无法保存：\n{e}")
+            return
+        fw, fh = self._original_full.size
+        self.statusBar().showMessage(f"已按 {fw} × {fh} 原尺寸保存到：{path}")
+
+    def _reset_sliders(self):
+        for slider in self._sliders.values():
+            slider.blockSignals(True)
+            slider.setValue(0)
+            slider.blockSignals(False)
+        for label in self._labels.values():
+            label.setText("0")
+        self._histogram.set_tones(0, 0, 0)
+
+    def _reset(self):
+        self._local_slider.setValue(0)
+        self._canvas.set_mask(None)
+        self._snapshot("重置全部")
+        self._apply_state(self._history[self._history_index])
+        self.statusBar().showMessage("已重置所有调整（可 Ctrl+Z 撤销）")
+
+    def _show_original(self):
+        if self._original is None:
+            return
+        self._comparing = True
+        self._canvas.set_image(self._original)
+        self._histogram.set_image(self._original)
+        self.statusBar().showMessage("正在查看原图（松开按钮恢复）")
+
+    def _show_adjusted(self):
+        if self._original is None:
+            return
+        self._comparing = False
+        self._render()
+        self.statusBar().showMessage("已恢复调整后效果")
+
+    def _on_adjust(self, value):
+        sender = self.sender()
+        for _name, key, _low, _high in ADJUSTMENTS:
+            if sender is self._sliders[key]:
+                self._labels[key].setText(str(value))
+                break
+        self._render()
+
+    def _apply_adjustments(self, base, mask):
+        """把当前的调整参数应用到给定图像，返回调整后的图。
+
+        base 可以是预览图，也可以是全分辨率原图——预览和保存共用同一套参数。
+        mask 需与 base 尺寸一致。
+        """
+        result = adjust_brightness(base, self._sliders["brightness"].value())
+        result = adjust_contrast(result, self._sliders["contrast"].value())
+        result = adjust_saturation(result, self._sliders["saturation"].value())
+        result = adjust_temperature(result, self._sliders["temperature"].value())
+        result = adjust_sharpness(result, self._sliders["sharpness"].value())
+        shadows, midtones, highlights = self._histogram.tones()
+        result = adjust_tones(result, shadows, midtones, highlights)
+
+        local = self._local_slider.value()
+        if mask is not None and local != 0:
+            locally_adjusted = adjust_brightness(result, local)
+            result = apply_mask(result, locally_adjusted, mask)
+        return result
+
+    def _render(self):
+        """在预览图上应用调整并显示。"""
+        if self._original is None:
+            return
+        self._current = self._apply_adjustments(self._original, self._canvas.mask())
+        if not self._comparing:
+            self._canvas.set_image(self._current)
+            self._histogram.set_image(self._current)
+
+    def _show_about(self):
+        QMessageBox.about(self, "关于 AuroraMate", "AuroraMate v0.1\n一个正在成长中的修图软件。")
