@@ -47,6 +47,23 @@ class HistogramWidget(QWidget):
             self._hist = compute_histogram(image)
         self.update()
 
+    @staticmethod
+    def _smooth_hist(hist):
+        """对 (3,256) 的直方图做高斯平滑，消除空洞 bin 造成的梳齿尖峰。
+
+        只在显示层平滑，不改动真实统计数据（_hist 保持原样）。
+        """
+        sigma = 2.0
+        radius = int(sigma * 3)
+        xs = np.arange(-radius, radius + 1)
+        kernel = np.exp(-(xs ** 2) / (2 * sigma * sigma))
+        kernel /= kernel.sum()
+        out = np.empty_like(hist, dtype=np.float64)
+        for ch in range(hist.shape[0]):
+            padded = np.pad(hist[ch].astype(np.float64), radius, mode="edge")
+            out[ch] = np.convolve(padded, kernel, mode="valid")
+        return out
+
     def _zone_at(self, x):
         """根据横坐标判断属于哪个区（0/1/2），越界返回 None。"""
         if not (0 <= x < self.width()):
@@ -117,7 +134,11 @@ class HistogramWidget(QWidget):
                 QColor(80, 255, 80, 170),
                 QColor(80, 140, 255, 170),
             ]
-            scaled = np.log1p(self._hist.astype(np.float64))
+            # 平滑：分区映射(adjust_tones)会压缩动态范围，导致某些亮度值被
+            # 跳过、直方图出现规律的空洞 bin，对数缩放后放大成梳齿状尖峰。
+            # 显示前做一次高斯平滑，抹掉空洞，得到专业软件那样的连续曲线。
+            smoothed = self._smooth_hist(self._hist)
+            scaled = np.log1p(smoothed)
             max_val = scaled.max() or 1.0
             for ch, color in enumerate(colors):
                 points = QPolygonF()

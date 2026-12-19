@@ -7,7 +7,7 @@
 """
 
 import numpy as np
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QSize, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
@@ -220,11 +220,19 @@ class PhotoCanvas(QLabel):
 
     # ---------- 显示刷新 ----------
 
+    # 图片四周留白（屏幕像素）：避免裁剪框四角顶到控件边缘、难以拖动
+    PADDING = 24
+
     def _rescale(self):
         if self._pixmap is None:
             return
+        # 缩放目标尺寸扣掉四周留白，让图片周围有一圈深色空间
+        avail = self.size()
+        target = avail - QSize(self.PADDING * 2, self.PADDING * 2)
+        if target.width() < 1 or target.height() < 1:
+            return
         scaled = self._pixmap.scaled(
-            self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
+            target, Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
         x = (self.width() - scaled.width()) // 2
         y = (self.height() - scaled.height()) // 2
@@ -354,7 +362,7 @@ class PhotoCanvas(QLabel):
             else:
                 handle = self._hit_handle(pos)
                 cursor = {
-                    "move": Qt.MoveCursor, "nw": Qt.SizeFDiagCursor,
+                    "move": Qt.SizeAllCursor, "nw": Qt.SizeFDiagCursor,
                     "se": Qt.SizeFDiagCursor, "ne": Qt.SizeBDiagCursor,
                     "sw": Qt.SizeBDiagCursor,
                 }.get(handle, Qt.ArrowCursor)
@@ -402,7 +410,10 @@ class PhotoCanvas(QLabel):
     def _preview_gradient(self, current):
         w, h = self._image_size
         if self._tool == self.TOOL_LINEAR:
-            self._mask = linear_gradient_mask((w, h), self._drag_start, current)
+            # invert=True：拖动起点（鼠标经过的后方）为选中区，终点方向渐隐
+            self._mask = linear_gradient_mask(
+                (w, h), self._drag_start, current, invert=True
+            )
         elif self._tool == self.TOOL_RADIAL:
             radius = max(1, int(np.hypot(
                 current[0] - self._drag_start[0], current[1] - self._drag_start[1]

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSlider,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -111,15 +112,19 @@ class MainWindow(QMainWindow):
         right.addWidget(self._canvas, stretch=1)
         right.addWidget(self._histogram)
 
-        # 左侧面板
-        panel = QVBoxLayout()
-        panel.addWidget(QLabel("调整"))
+        # 左侧面板：上面是三个功能分页（调整 / 蒙版 / 裁剪），
+        # 分页外面、面板底部固定显示历史步骤（任何分页下都能看到）。
+        self._tabs = QTabWidget()
+
+        # ===== 分页 1：调整 =====
+        adjust_page = QWidget()
+        adjust_layout = QVBoxLayout(adjust_page)
         self._sliders = {}
         self._labels = {}
         for _name, key, low, high in ADJUSTMENTS:
             self._sliders[key] = self._make_slider(low, high)
             self._labels[key] = QLabel("0")
-            panel.addLayout(self._slider_row(_name, self._sliders[key], self._labels[key]))
+            adjust_layout.addLayout(self._slider_row(_name, self._sliders[key], self._labels[key]))
 
         self._reset_button = QPushButton("重置")
         self._reset_button.setToolTip("把所有调整恢复到原始状态")
@@ -127,11 +132,14 @@ class MainWindow(QMainWindow):
         self._compare_button = QPushButton("按住看原图")
         self._compare_button.pressed.connect(self._show_original)
         self._compare_button.released.connect(self._show_adjusted)
-        panel.addWidget(self._reset_button)
-        panel.addWidget(self._compare_button)
+        adjust_layout.addWidget(self._reset_button)
+        adjust_layout.addWidget(self._compare_button)
+        adjust_layout.addStretch()
+        self._tabs.addTab(adjust_page, "调整")
 
-        # 局部调整工具区
-        panel.addWidget(QLabel("局部调整（蒙版）"))
+        # ===== 分页 2：蒙版 =====
+        mask_page = QWidget()
+        mask_layout = QVBoxLayout(mask_page)
         self._tool_group = QButtonGroup()
         self._tool_buttons = {}
         tool_row = QHBoxLayout()
@@ -143,14 +151,14 @@ class MainWindow(QMainWindow):
             self._tool_group.addButton(btn)
             self._tool_buttons[tool] = btn
             tool_row.addWidget(btn)
-        panel.addLayout(tool_row)
+        mask_layout.addLayout(tool_row)
 
         self._local_slider = QSlider(Qt.Horizontal)
         self._local_slider.setRange(-255, 255)
         self._local_slider.setValue(0)
         self._local_slider.valueChanged.connect(self._on_local_changed)
         self._local_label = QLabel("局部亮度: 0")
-        panel.addLayout(self._slider_row("局部亮度", self._local_slider, self._local_label))
+        mask_layout.addLayout(self._slider_row("局部亮度", self._local_slider, self._local_label))
 
         self._brush_slider = QSlider(Qt.Horizontal)
         self._brush_slider.setRange(5, 150)
@@ -160,7 +168,7 @@ class MainWindow(QMainWindow):
         self._brush_label = QLabel("笔刷: 40")
         self._brush_slider.valueChanged.connect(
             lambda v: self._brush_label.setText(f"笔刷: {v}"))
-        panel.addLayout(self._slider_row("笔刷大小", self._brush_slider, self._brush_label))
+        mask_layout.addLayout(self._slider_row("笔刷大小", self._brush_slider, self._brush_label))
 
         mask_row = QHBoxLayout()
         self._show_mask_button = QPushButton("显示蒙版")
@@ -170,20 +178,23 @@ class MainWindow(QMainWindow):
         self._clear_mask_button.clicked.connect(self._clear_mask)
         mask_row.addWidget(self._show_mask_button)
         mask_row.addWidget(self._clear_mask_button)
-        panel.addLayout(mask_row)
+        mask_layout.addLayout(mask_row)
+        mask_layout.addStretch()
+        self._tabs.addTab(mask_page, "蒙版")
 
-        # 裁剪工具区
-        panel.addWidget(QLabel("裁剪"))
+        # ===== 分页 3：裁剪 =====
+        crop_page = QWidget()
+        crop_layout = QVBoxLayout(crop_page)
         self._crop_button = QPushButton("进入裁剪")
         self._crop_button.setCheckable(True)
         self._crop_button.toggled.connect(self._toggle_crop)
-        panel.addWidget(self._crop_button)
+        crop_layout.addWidget(self._crop_button)
 
         self._preset_combo = QComboBox()
         for name in PRESETS:
             self._preset_combo.addItem(name)
         self._preset_combo.currentTextChanged.connect(self._on_preset_changed)
-        panel.addWidget(self._preset_combo)
+        crop_layout.addWidget(self._preset_combo)
 
         custom_row = QHBoxLayout()
         self._ratio_w = QLineEdit("16")
@@ -196,7 +207,7 @@ class MainWindow(QMainWindow):
         custom_row.addWidget(QLabel(":"))
         custom_row.addWidget(self._ratio_h)
         custom_row.addWidget(self._apply_ratio)
-        panel.addLayout(custom_row)
+        crop_layout.addLayout(custom_row)
 
         crop_action_row = QHBoxLayout()
         self._rotate_crop_button = QPushButton("旋转比例")
@@ -205,18 +216,22 @@ class MainWindow(QMainWindow):
         self._apply_crop_button.clicked.connect(self._on_apply_crop)
         crop_action_row.addWidget(self._rotate_crop_button)
         crop_action_row.addWidget(self._apply_crop_button)
-        panel.addLayout(crop_action_row)
+        crop_layout.addLayout(crop_action_row)
+        crop_layout.addStretch()
+        self._tabs.addTab(crop_page, "裁剪")
 
+        # 分页占满上方，历史步骤固定在底部常驻
+        panel = QVBoxLayout()
+        panel.addWidget(self._tabs, stretch=1)
         panel.addWidget(QLabel("历史步骤"))
         self._history_list = QListWidget()
-        self._history_list.setMaximumHeight(130)
+        self._history_list.setMaximumHeight(150)
         self._history_list.currentRowChanged.connect(self._on_history_clicked)
         panel.addWidget(self._history_list)
-        panel.addStretch()
 
         panel_widget = QWidget()
         panel_widget.setLayout(panel)
-        panel_widget.setMaximumWidth(260)
+        panel_widget.setMaximumWidth(300)
 
         layout = QHBoxLayout()
         layout.addWidget(panel_widget)
@@ -623,6 +638,8 @@ class MainWindow(QMainWindow):
             return
         fw, fh = self._original_full.size
         self.statusBar().showMessage(f"已按 {fw} × {fh} 原尺寸保存到：{path}")
+        # 导出也记为一步历史（图像状态未变，用 force 强制记录这条动作）
+        self._snapshot(f"导出到 {path}", force=True)
 
     def _reset_sliders(self):
         for slider in self._sliders.values():
