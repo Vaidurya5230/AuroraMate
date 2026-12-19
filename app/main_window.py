@@ -7,9 +7,11 @@ from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QMainWindow,
     QMessageBox,
@@ -27,6 +29,7 @@ from engine.adjust import (
     adjust_temperature,
     adjust_tones,
 )
+from engine.crop import PRESETS, apply_crop, crop_mask, fit_ratio_box
 from engine.image_io import load_rgb, save_image
 from engine.mask import apply_mask
 from engine.preview import make_preview, needs_preview
@@ -55,12 +58,17 @@ TOOLS = (
 
 @dataclass
 class HistoryStep:
-    """一步历史：滑块状态 + 局部亮度 + 蒙版副本 + 描述。"""
+    """一步历史：滑块状态 + 局部亮度 + 蒙版副本 + 图像引用 + 描述。
+
+    image_ref 指向该步骤对应的 (full, preview, fast) 三图组，
+    普通步骤共享同一引用，裁剪步骤指向新图组——撤销/跳转时能恢复正确图像。
+    """
 
     state: tuple
     local: int
     mask: object  # numpy 数组副本或 None
     label: str
+    image_ref: object = None  # (full, preview, fast) 元组，共享引用
 
 
 class MainWindow(QMainWindow):
@@ -163,6 +171,41 @@ class MainWindow(QMainWindow):
         mask_row.addWidget(self._clear_mask_button)
         panel.addLayout(mask_row)
 
+        # 裁剪工具区
+        panel.addWidget(QLabel("裁剪"))
+        self._crop_button = QPushButton("进入裁剪")
+        self._crop_button.setCheckable(True)
+        self._crop_button.toggled.connect(self._toggle_crop)
+        panel.addWidget(self._crop_button)
+
+        self._preset_combo = QComboBox()
+        for name in PRESETS:
+            self._preset_combo.addItem(name)
+        self._preset_combo.currentTextChanged.connect(self._on_preset_changed)
+        panel.addWidget(self._preset_combo)
+
+        custom_row = QHBoxLayout()
+        self._ratio_w = QLineEdit("16")
+        self._ratio_h = QLineEdit("9")
+        self._ratio_w.setPlaceholderText("宽")
+        self._ratio_h.setPlaceholderText("高")
+        self._apply_ratio = QPushButton("自定义")
+        self._apply_ratio.clicked.connect(self._on_custom_ratio)
+        custom_row.addWidget(self._ratio_w)
+        custom_row.addWidget(QLabel(":"))
+        custom_row.addWidget(self._ratio_h)
+        custom_row.addWidget(self._apply_ratio)
+        panel.addLayout(custom_row)
+
+        crop_action_row = QHBoxLayout()
+        self._rotate_crop_button = QPushButton("旋转比例")
+        self._rotate_crop_button.clicked.connect(self._on_rotate_crop)
+        self._apply_crop_button = QPushButton("应用裁剪")
+        self._apply_crop_button.clicked.connect(self._on_apply_crop)
+        crop_action_row.addWidget(self._rotate_crop_button)
+        crop_action_row.addWidget(self._apply_crop_button)
+        panel.addLayout(crop_action_row)
+
         panel.addWidget(QLabel("历史步骤"))
         self._history_list = QListWidget()
         self._history_list.setMaximumHeight(130)
@@ -247,16 +290,24 @@ class MainWindow(QMainWindow):
         parts = [f"{name} {after:+d}" for name, before, after in zip(names, old, new) if before != after]
         return "，".join(parts) if parts else "调整"
 
-    def _snapshot(self, label):
-        """把当前完整状态（滑块+局部亮度+蒙版副本）记为一步历史。"""
+    def _current_image_ref(self):
+        return (self._original_full, self._original, self._original_fast)
+
+    def _snapshot(self, label, force=False):
+        """把当前完整状态（滑块+局部亮度+蒙版+图像引用）记为一步历史。"""
         state = self._current_state()
         local = self._local_slider.value()
         mask = None if self._canvas.mask() is None else self._canvas.mask().copy()
+        image_ref = self._current_image_ref()
         cur = self._history[self._history_index]
-        if state == cur.state and local == cur.local and self._masks_equal(mask, cur.mask):
+        same_images = cur.image_ref is not None and all(
+            a is b for a, b in zip(image_ref, cur.image_ref)
+        )
+        if not force and state == cur.state and local == cur.local \
+                and self._masks_equal(mask, cur.mask) and same_images:
             return
         self._history = self._history[: self._history_index + 1]
-        self._history.append(HistoryStep(state, local, mask, label))
+        self._history.append(HistoryStep(state, local, mask, label, image_ref))
         self._history_index = len(self._history) - 1
         self._update_history_actions()
         self._refresh_history_list()
@@ -268,6 +319,9 @@ class MainWindow(QMainWindow):
         return a.shape == b.shape and bool(np.array_equal(a, b))
 
     def _apply_state(self, step):
+        # 恢复该步骤对应的图像（普通步骤共享引用，裁剪步骤指向裁剪后的图）
+        if step.image_ref is not None:
+            self._original_full, self._original, self._original_fast = step.image_ref
         for (_name, key, _low, _high), value in zip(ADJUSTMENTS, step.state[:5]):
             slider = self._sliders[key]
             slider.blockSignals(True)
@@ -398,6 +452,98 @@ class MainWindow(QMainWindow):
         self._history_list.setCurrentRow(self._history_index)
         self._history_list.blockSignals(False)
 
+    # ---------- 裁剪 ----------
+
+    def _current_ratio(self):
+        name = self._preset_combo.currentText()
+        return PRESETS.get(name, (0, 0))
+
+    def _toggle_crop(self, checked):
+        if checked:
+            if self._original is None:
+                QMessageBox.information(self, "提示", "请先打开一张照片。")
+                self._crop_button.setChecked(False)
+                return
+            ratio = self._current_ratio()
+            if ratio == (0, 0):
+                box = (0, 0, self._original.width, self._original.height)
+            else:
+                box = fit_ratio_box(self._original.size, *ratio)
+            self._canvas.start_crop(box, ratio)
+            self.statusBar().showMessage("裁剪模式：拖动框或四角调整，选好比例后点“应用裁剪”")
+        else:
+            self._canvas.stop_crop()
+
+    def _on_preset_changed(self, name):
+        if self._crop_button.isChecked():
+            self._canvas.set_crop_ratio(PRESETS.get(name, (0, 0)))
+
+    def _on_custom_ratio(self):
+        try:
+            rw = int(self._ratio_w.text())
+            rh = int(self._ratio_h.text())
+            if rw <= 0 or rh <= 0:
+                raise ValueError
+        except ValueError:
+            QMessageBox.warning(self, "比例无效", "请输入两个正整数，例如 16 和 9。")
+            return
+        self._preset_combo.setCurrentIndex(-1)  # 取消预设选中
+        if self._crop_button.isChecked():
+            self._canvas.set_crop_ratio((rw, rh))
+        self.statusBar().showMessage(f"自定义比例 {rw}:{rh}")
+
+    def _on_rotate_crop(self):
+        if not self._crop_button.isChecked():
+            QMessageBox.information(self, "提示", "请先点“进入裁剪”。")
+            return
+        self._canvas.rotate_crop_ratio()
+        # 同步预设下拉（若旋转后正好等于某个预设）
+        box = self._canvas.crop_box()
+        if box and box[2] > 0 and box[3] > 0:
+            for name, (rw, rh) in PRESETS.items():
+                if rw and rh and abs(box[2] / box[3] - rw / rh) < 0.02:
+                    self._preset_combo.blockSignals(True)
+                    self._preset_combo.setCurrentText(name)
+                    self._preset_combo.blockSignals(False)
+                    break
+
+    def _on_apply_crop(self):
+        if not self._crop_button.isChecked() or self._canvas.crop_box() is None:
+            QMessageBox.information(self, "提示", "请先点“进入裁剪”并调整好框。")
+            return
+        box = self._canvas.crop_box()
+        try:
+            # 在预览图上裁剪，得到新的三图组
+            new_preview = apply_crop(self._original, box)
+            new_fast = make_preview(new_preview, max_edge=700)
+            # 全分辨率图按相同比例裁剪
+            fw, fh = self._original_full.size
+            pw, ph = self._original.size
+            full_box = (
+                int(box[0] * fw / pw), int(box[1] * fh / ph),
+                int(box[2] * fw / pw), int(box[3] * fh / ph),
+            )
+            new_full = apply_crop(self._original_full, full_box)
+            # 蒙版同步裁剪
+            new_mask = crop_mask(self._canvas.mask(), box)
+
+            self._original_full = new_full
+            self._original = new_preview
+            self._original_fast = new_fast
+            self._canvas.set_mask(new_mask)
+        except Exception as e:
+            QMessageBox.warning(self, "裁剪失败", f"无法完成裁剪：\n{e}")
+            return
+
+        # 退出裁剪模式，记一步历史（含新图像引用）
+        self._crop_button.setChecked(False)
+        self._canvas.stop_crop()
+        self._snapshot(f"裁剪 → {new_full.width}×{new_full.height}", force=True)
+        self._render()
+        self.statusBar().showMessage(
+            f"已裁剪：{new_full.width} × {new_full.height} 像素（可 Ctrl+Z 撤销）"
+        )
+
     # ---------- 文件与渲染 ----------
 
     def _open_image(self):
@@ -422,7 +568,7 @@ class MainWindow(QMainWindow):
         self._reset_sliders()
         self._local_slider.setValue(0)
         self._canvas.set_mask(None)
-        self._history = [HistoryStep(ZERO_STATE, 0, None, "原始状态")]
+        self._history = [HistoryStep(ZERO_STATE, 0, None, "原始状态", self._current_image_ref())]
         self._history_index = 0
         self._update_history_actions()
         self._refresh_history_list()

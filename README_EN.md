@@ -15,6 +15,7 @@ A lightweight desktop photo editor written in Python, covering Lightroom-style c
 - **Local adjustments**: linear gradient, radial gradient, brush and eraser masks
 - **Non-destructive editing**: original never modified; all edits are reversible
 - **Undo & redo**: Ctrl+Z / Ctrl+Y, with a visual history step list
+- **Crop**: preset ratios (1:1, 16:9, 9:16, 4:3, etc.), custom ratio, rotatable crop box, draggable adjustment
 - **Large image support**: preview-based editing with full-resolution export, smooth on 6000×4000 photos
 
 ## Quick start
@@ -54,6 +55,7 @@ engine/              engine layer (pure image processing, no UI)
   histogram.py         histogram computation
   mask.py              mask generation & blending
   preview.py           large-image preview
+  crop.py              crop ratio computation & execution
 resources/           icon & splash screen
 samples/             helper scripts
 ```

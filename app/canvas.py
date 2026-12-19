@@ -1,12 +1,14 @@
 """照片画布控件（app 层）。
 
-显示照片，并支持在照片上绘制蒙版（线性渐变/径向渐变/画笔）。
+显示照片，并支持：
+- 蒙版绘制（线性渐变/径向渐变/画笔）
+- 裁剪框交互（拖动/缩放/比例锁定）
 负责把窗口坐标换算成图片坐标——这是缩放显示下的关键。
 """
 
 import numpy as np
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QImage, QPixmap
+from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
 from PySide6.QtWidgets import QLabel
 
 from engine.image_io import to_bytes
@@ -14,16 +16,19 @@ from engine.mask import linear_gradient_mask, paint_on_mask, radial_gradient_mas
 
 
 class PhotoCanvas(QLabel):
-    # 蒙版发生变化时发出，供主窗口重绘/记历史
     maskChanged = Signal()
     maskDragStarted = Signal()
     maskDragFinished = Signal()
+    cropChanged = Signal()
 
     TOOL_NONE = "none"
     TOOL_LINEAR = "linear"
     TOOL_RADIAL = "radial"
     TOOL_BRUSH = "brush"
     TOOL_ERASER = "eraser"
+
+    # 裁剪框手柄命中区域（图片像素）
+    HANDLE = 18
 
     def __init__(self):
         super().__init__()
@@ -32,22 +37,27 @@ class PhotoCanvas(QLabel):
         self.setMouseTracking(True)
 
         self._pixmap = None
-        self._image_size = None  # 原图尺寸 (w, h)
-        self._display_rect = None  # 缩放后图片在控件里的位置 (x, y, w, h)
-        self._mask = None  # 蒙版数组 (h, w)，None 表示未创建
-        self._show_mask = False  # 是否叠加显示蒙版
+        self._image_size = None
+        self._display_rect = None
+        self._mask = None
+        self._show_mask = False
 
         self._tool = self.TOOL_NONE
         self._brush_size = 40
         self._brush_hardness = 0.6
         self._dragging = False
-        self._drag_start = None  # 图片坐标
+        self._drag_start = None
         self._last_point = None
+
+        # 裁剪框
+        self._crop_mode = False
+        self._crop_box = None       # (x, y, w, h) 图片像素
+        self._crop_ratio = (0, 0)   # (宽, 高)，(0,0) 表示自由
+        self._crop_drag = None      # 当前拖动类型：'move' 或 'nw/ne/sw/se'
 
     # ---------- 显示 ----------
 
     def set_image(self, image):
-        """设置要显示的图像（只显示原图，蒙版另外叠加）。"""
         if image is None:
             self._pixmap = None
             self._image_size = None
@@ -60,7 +70,6 @@ class PhotoCanvas(QLabel):
         self._rescale()
 
     def set_mask(self, mask):
-        """从外部设置蒙版（撤销/跳转时用）。"""
         self._mask = None if mask is None else np.array(mask, dtype=np.float32)
         self._refresh_display()
 
@@ -69,7 +78,8 @@ class PhotoCanvas(QLabel):
 
     def set_tool(self, tool):
         self._tool = tool
-        self.setCursor(Qt.CrossCursor if tool != self.TOOL_NONE else Qt.ArrowCursor)
+        if not self._crop_mode:
+            self.setCursor(Qt.CrossCursor if tool != self.TOOL_NONE else Qt.ArrowCursor)
 
     def set_brush_size(self, size):
         self._brush_size = size
@@ -78,13 +88,132 @@ class PhotoCanvas(QLabel):
         self._show_mask = show
         self._refresh_display()
 
+    # ---------- 裁剪框 ----------
+
+    def start_crop(self, box, ratio):
+        """进入裁剪模式。box=(x,y,w,h)，ratio=(rw,rh)。"""
+        self._crop_mode = True
+        self._crop_box = list(box)
+        self._crop_ratio = ratio
+        self._tool = self.TOOL_NONE
+        self.setCursor(Qt.ArrowCursor)
+        self._refresh_display()
+
+    def stop_crop(self):
+        self._crop_mode = False
+        self._crop_box = None
+        self._crop_drag = None
+        self.setCursor(Qt.ArrowCursor)
+        self._refresh_display()
+
+    def crop_box(self):
+        return tuple(int(v) for v in self._crop_box) if self._crop_box else None
+
+    def set_crop_ratio(self, ratio):
+        """切换比例：以框中心为基准重新适配。"""
+        self._crop_ratio = ratio
+        if ratio == (0, 0) or self._crop_box is None:
+            self._refresh_display()
+            return
+        from engine.crop import fit_ratio_box
+        cx = self._crop_box[0] + self._crop_box[2] / 2
+        cy = self._crop_box[1] + self._crop_box[3] / 2
+        # 用当前框面积开方作为目标尺寸基准
+        base = int(np.sqrt(self._crop_box[2] * self._crop_box[3]))
+        rw, rh = ratio
+        w = int(base * rw / max(rw, rh))
+        h = int(base * rh / max(rw, rh))
+        x = int(cx - w / 2)
+        y = int(cy - h / 2)
+        self._crop_box = self._clamp_box(x, y, w, h)
+        self._refresh_display()
+
+    def rotate_crop_ratio(self):
+        """把当前比例宽高互换（4:3 ↔ 3:4）。"""
+        rw, rh = self._crop_ratio
+        if rw == 0 or rh == 0:
+            return
+        self.set_crop_ratio((rh, rw))
+
+    def _clamp_box(self, x, y, w, h):
+        """把裁剪框限制在图片范围内。"""
+        iw, ih = self._image_size
+        w = max(20, min(w, iw))
+        h = max(20, min(h, ih))
+        x = max(0, min(x, iw - w))
+        y = max(0, min(y, ih - h))
+        return [x, y, w, h]
+
+    def _hit_handle(self, pos):
+        """判断鼠标点在裁剪框的哪个手柄上。"""
+        if self._crop_box is None:
+            return None
+        x, y, w, h = self._crop_box
+        ex, ey = x + w, y + h
+        r = self.HANDLE
+        corners = {
+            "nw": (x, y), "ne": (ex, y), "sw": (x, ey), "se": (ex, ey),
+        }
+        for name, (hx, hy) in corners.items():
+            if abs(pos[0] - hx) <= r and abs(pos[1] - hy) <= r:
+                return name
+        if x < pos[0] < ex and y < pos[1] < ey:
+            return "move"
+        return None
+
+    def _drag_handle(self, handle, pos):
+        """根据拖动的手柄和当前鼠标位置，更新裁剪框。"""
+        x, y, w, h = self._crop_box
+        iw, ih = self._image_size
+        rw, rh = self._crop_ratio
+        locked = rw > 0 and rh > 0
+
+        if handle == "move":
+            dx = pos[0] - self._last_point[0]
+            dy = pos[1] - self._last_point[1]
+            self._crop_box = self._clamp_box(x + dx, y + dy, w, h)
+            self._last_point = pos
+            self.cropChanged.emit()
+            self._refresh_display()
+            return
+
+        # 四角缩放
+        anchor = {
+            "nw": (x + w, y + h), "ne": (x, y + h),
+            "sw": (x + w, y), "se": (x, y),
+        }[handle]
+        ax, ay = anchor
+        if locked:
+            # 用鼠标到锚点的距离，按锁定比例算宽高
+            raw_w = abs(pos[0] - ax)
+            raw_h = abs(pos[1] - ay)
+            if raw_w / rw > raw_h / rh:
+                w = raw_w
+                h = int(raw_w * rh / rw)
+            else:
+                h = raw_h
+                w = int(raw_h * rw / rh)
+            w, h = max(20, w), max(20, h)
+            # 根据手柄方向决定框的新左上角
+            nx = ax - w if handle in ("nw", "sw") else ax
+            ny = ay - h if handle in ("nw", "ne") else ay
+        else:
+            nx = min(pos[0], ax)
+            ny = min(pos[1], ay)
+            w = abs(pos[0] - ax)
+            h = abs(pos[1] - ay)
+        self._crop_box = self._clamp_box(nx, ny, w, h)
+        self.cropChanged.emit()
+        self._refresh_display()
+
+    # ---------- 显示刷新 ----------
+
     def _rescale(self):
         if self._pixmap is None:
             return
         scaled = self._pixmap.scaled(
             self.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation
         )
-        # 计算缩放后图片在控件中的位置（QLabel 居中显示）
         x = (self.width() - scaled.width()) // 2
         y = (self.height() - scaled.height()) // 2
         self._display_rect = (x, y, scaled.width(), scaled.height())
@@ -92,17 +221,16 @@ class PhotoCanvas(QLabel):
         self._refresh_display()
 
     def _refresh_display(self):
-        """把蒙版以半透明叠加到图片上显示。"""
         if self._pixmap is None:
             return
         base = self._pixmap.copy()
+        painter = QPainter(base)
+        dx, dy, dw, dh = self._display_rect
+        sx = dw / self._image_size[0]
+        sy = dh / self._image_size[1]
+
+        # 蒙版叠加
         if self._show_mask and self._mask is not None:
-            from PySide6.QtGui import QBrush, QColor, QPainter
-            painter = QPainter(base)
-            dx, dy, dw, dh = self._display_rect
-            sx = dw / self._image_size[0]
-            sy = dh / self._image_size[1]
-            # 按蒙版逐像素画半透明红色叠加（降采样以控制性能）
             step = max(1, int(self._image_size[0] / 300))
             h, w = self._mask.shape
             for py in range(0, h, step):
@@ -116,13 +244,39 @@ class PhotoCanvas(QLabel):
                         int(dx + px * sx), int(dy + py * sy),
                         int(np.ceil(step * sx)), int(np.ceil(step * sy)),
                     )
-            painter.end()
+
+        # 裁剪框：外部压暗 + 框线 + 三分线
+        if self._crop_mode and self._crop_box is not None:
+            cx, cy, cw, ch = self._crop_box
+            rx, ry = int(dx + cx * sx), int(dy + cy * sy)
+            rw, rh = int(cw * sx), int(ch * sy)
+            shade = QColor(0, 0, 0, 130)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(shade))
+            painter.drawRect(dx, dy, rx - dx, dh)              # 左
+            painter.drawRect(rx + rw, dy, dx + dw - rx - rw, dh)  # 右
+            painter.drawRect(rx, dy, rw, ry - dy)              # 上
+            painter.drawRect(rx, ry + rh, rw, dy + dh - ry - rh)  # 下
+
+            painter.setPen(QPen(QColor(255, 255, 255, 230), 2))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(rx, ry, rw, rh)
+            painter.setPen(QPen(QColor(255, 255, 255, 90), 1))
+            for i in (1, 2):
+                painter.drawLine(rx + rw * i // 3, ry, rx + rw * i // 3, ry + rh)
+                painter.drawLine(rx, ry + rh * i // 3, rx + rw, ry + rh * i // 3)
+            # 四角手柄
+            painter.setPen(QPen(QColor(255, 200, 80), 3))
+            for hx, hy in [(rx, ry), (rx + rw, ry), (rx, ry + rh), (rx + rw, ry + rh)]:
+                painter.drawLine(hx - 6, hy, hx + 6, hy)
+                painter.drawLine(hx, hy - 6, hx, hy + 6)
+
+        painter.end()
         self.setPixmap(base)
 
     # ---------- 坐标换算 ----------
 
     def _to_image_pos(self, widget_pos):
-        """控件坐标 → 图片像素坐标；点在图片外返回 None。"""
         if self._display_rect is None or self._image_size is None:
             return None
         dx, dy, dw, dh = self._display_rect
@@ -138,10 +292,24 @@ class PhotoCanvas(QLabel):
     # ---------- 鼠标交互 ----------
 
     def mousePressEvent(self, event):
-        if self._tool == self.TOOL_NONE or self._image_size is None:
+        if self._image_size is None:
+            return
+        if event.button() != Qt.LeftButton:
             return
         pos = self._to_image_pos(event.position())
         if pos is None:
+            return
+
+        if self._crop_mode:
+            handle = self._hit_handle(pos)
+            if handle is None:
+                return
+            self._crop_drag = handle
+            self._last_point = pos
+            self._dragging = True
+            return
+
+        if self._tool == self.TOOL_NONE:
             return
         self._dragging = True
         self._drag_start = pos
@@ -149,26 +317,43 @@ class PhotoCanvas(QLabel):
         if self._mask is None:
             self._mask = np.zeros((self._image_size[1], self._image_size[0]), dtype=np.float32)
         self.maskDragStarted.emit()
-
         if self._tool in (self.TOOL_BRUSH, self.TOOL_ERASER):
             self._paint_at(pos, pos)
 
     def mouseMoveEvent(self, event):
-        if not self._dragging:
+        if self._image_size is None:
             return
         pos = self._to_image_pos(event.position())
         if pos is None:
             return
+
+        if self._crop_mode:
+            if self._dragging and self._crop_drag:
+                self._drag_handle(self._crop_drag, pos)
+            else:
+                handle = self._hit_handle(pos)
+                cursor = {
+                    "move": Qt.MoveCursor, "nw": Qt.SizeFDiagCursor,
+                    "se": Qt.SizeFDiagCursor, "ne": Qt.SizeBDiagCursor,
+                    "sw": Qt.SizeBDiagCursor,
+                }.get(handle, Qt.ArrowCursor)
+                self.setCursor(cursor)
+            return
+
+        if not self._dragging:
+            return
         if self._tool in (self.TOOL_BRUSH, self.TOOL_ERASER):
-            # 沿上次到本次的连线密集补点，避免快速拖动出现断点
             self._paint_line(self._last_point, pos)
             self._last_point = pos
         else:
-            # 渐变类：预览用起点到当前点
             self._preview_gradient(pos)
         self.maskChanged.emit()
 
     def mouseReleaseEvent(self, event):
+        if self._crop_mode:
+            self._crop_drag = None
+            self._dragging = False
+            return
         if not self._dragging:
             return
         pos = self._to_image_pos(event.position())
