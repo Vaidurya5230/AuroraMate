@@ -1,0 +1,42 @@
+# Python 虚拟环境（~733MB，绝不提交）
+.venv/
+venv/
+env/
+
+# 打包构建产物（~157MB + ~63MB zip，由源码重新生成）
+build/
+build_new/
+dist/
+dist_new/
+*.spec.bak
+*.zip
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# PyInstaller 中间文件与本地打包配置（保留在本地，不进仓库）
+*.manifest
+*.spec
+
+# 本地生成的样张（保留在本地，不进仓库）
+samples/mask_sample.png
+
+# IDE / 编辑器
+.vscode/
+.idea/
+*.swp
+
+# WorkBuddy 工作区数据（开发记录，非项目源码）
+.workbuddy/
+*.miora
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 运行时生成的用户配置（如有）
+*.log
