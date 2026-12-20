@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
-from segment_anything import Segmenter
+from sam_engine import Segmenter
 
 BASE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 

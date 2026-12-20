@@ -2,6 +2,7 @@
 # 注意：torch 用官方 CUDA 源单独装，见 ai/README.md
 torch>=2.0
 torchvision>=0.15
-opencv-python-headless>=4.8
+opencv-python>=4.8
 segment-anything>=1.0
 matplotlib>=3.7
+ultralytics>=8.0

@@ -20,12 +20,14 @@ class PhotoCanvas(QLabel):
     maskDragStarted = Signal()
     maskDragFinished = Signal()
     cropChanged = Signal()
+    # AI 选区：单击某点请求 SAM 分割。参数 (图片x, 图片y, 是否正点)
+    aiClickRequested = Signal(int, int, bool)
 
     TOOL_NONE = "none"
     TOOL_LINEAR = "linear"
     TOOL_RADIAL = "radial"
     TOOL_BRUSH = "brush"
-    TOOL_ERASER = "eraser"
+    TOOL_AI = "ai"
 
     # 裁剪框手柄命中区域（图片像素）
     HANDLE = 18
@@ -53,6 +55,12 @@ class PhotoCanvas(QLabel):
         self._dragging = False
         self._drag_start = None
         self._last_point = None
+
+        # AI 工具：区分「单击选区」和「按住拖动=画笔微调」
+        self._ai_press_pos = None   # 按下时的屏幕坐标 (x, y)
+        self._ai_dragging = False   # 是否已进入拖动微调
+        # 「从蒙版减」模式下拖动默认擦除；Shift 在两种模式下都表示反转方向
+        self._ai_drag_erase = False
 
         # 裁剪框
         self._crop_mode = False
@@ -89,6 +97,10 @@ class PhotoCanvas(QLabel):
 
     def set_brush_size(self, size):
         self._brush_size = size
+
+    def set_ai_drag_erase(self, erase):
+        """设置 AI 工具拖动时的默认方向：False=补画，True=擦除（从蒙版减模式）。"""
+        self._ai_drag_erase = bool(erase)
 
     def set_show_mask(self, show):
         self._show_mask = show
@@ -340,13 +352,20 @@ class PhotoCanvas(QLabel):
 
         if self._tool == self.TOOL_NONE:
             return
+        if self._tool == self.TOOL_AI:
+            # 单击=AI 选点；按住拖动=在 AI 蒙版上画笔微调。
+            # 先记下按下位置，松开时按是否移动过决定走哪条路。
+            self._ai_press_pos = (event.position().x(), event.position().y())
+            self._ai_dragging = False
+            self._last_point = pos
+            return
         self._dragging = True
         self._drag_start = pos
         self._last_point = pos
         if self._mask is None:
             self._mask = np.zeros((self._image_size[1], self._image_size[0]), dtype=np.float32)
         self.maskDragStarted.emit()
-        if self._tool in (self.TOOL_BRUSH, self.TOOL_ERASER):
+        if self._tool == self.TOOL_BRUSH:
             self._paint_at(pos, pos)
 
     def mouseMoveEvent(self, event):
@@ -369,9 +388,37 @@ class PhotoCanvas(QLabel):
                 self.setCursor(cursor)
             return
 
+        if self._tool == self.TOOL_AI:
+            # AI 工具下的拖动：直接在当前蒙版上涂抹微调
+            if self._ai_press_pos is None:
+                return
+            move = np.hypot(
+                event.position().x() - self._ai_press_pos[0],
+                event.position().y() - self._ai_press_pos[1],
+            )
+            if not self._ai_dragging and move < 6:  # 6 屏幕像素内视为单击
+                return
+            if not self._ai_dragging:
+                self._ai_dragging = True
+                self._dragging = True
+                if self._mask is None:
+                    self._mask = np.zeros(
+                        (self._image_size[1], self._image_size[0]), dtype=np.float32
+                    )
+                self.maskDragStarted.emit()
+            # Shift 反转方向；默认方向由「从蒙版减」模式决定：
+            # 新选区/加到蒙版 → 默认补画，Shift+拖动擦除
+            # 从蒙版减       → 默认擦除，Shift+拖动补画
+            shift = bool(event.modifiers() & Qt.ShiftModifier)
+            erase = self._ai_drag_erase != shift
+            self._paint_line(self._last_point, pos, erase=erase)
+            self._last_point = pos
+            self.maskChanged.emit()
+            return
+
         if not self._dragging:
             return
-        if self._tool in (self.TOOL_BRUSH, self.TOOL_ERASER):
+        if self._tool == self.TOOL_BRUSH:
             self._paint_line(self._last_point, pos)
             self._last_point = pos
         else:
@@ -383,6 +430,25 @@ class PhotoCanvas(QLabel):
             self._crop_drag = None
             self._dragging = False
             return
+
+        if self._tool == self.TOOL_AI:
+            pressed = self._ai_press_pos is not None
+            dragged = self._ai_dragging
+            self._ai_press_pos = None
+            self._ai_dragging = False
+            if not pressed:
+                return
+            if dragged:
+                self._dragging = False
+                self.maskDragFinished.emit()
+            else:
+                # 没拖动 → 当作 AI 选点
+                pos = self._to_image_pos(event.position())
+                if pos is not None:
+                    positive = not bool(event.modifiers() & Qt.ShiftModifier)
+                    self.aiClickRequested.emit(pos[0], pos[1], positive)
+            return
+
         if not self._dragging:
             return
         pos = self._to_image_pos(event.position())
@@ -391,21 +457,22 @@ class PhotoCanvas(QLabel):
         self._dragging = False
         self.maskDragFinished.emit()
 
-    def _paint_at(self, pos, _unused):
-        erase = self._tool == self.TOOL_ERASER
+    def _paint_at(self, pos, _unused, erase=None):
+        if erase is None:
+            erase = False
         paint_on_mask(
             self._mask, pos[0], pos[1], self._brush_size / 2,
             hardness=self._brush_hardness, erase=erase,
         )
         self._refresh_display()
 
-    def _paint_line(self, p0, p1):
+    def _paint_line(self, p0, p1, erase=None):
         dx, dy = p1[0] - p0[0], p1[1] - p0[1]
         steps = max(1, int(np.hypot(dx, dy) / max(1, self._brush_size / 4)))
         for i in range(1, steps + 1):
             x = int(p0[0] + dx * i / steps)
             y = int(p0[1] + dy * i / steps)
-            self._paint_at((x, y), None)
+            self._paint_at((x, y), None, erase=erase)
 
     def _preview_gradient(self, current):
         w, h = self._image_size
