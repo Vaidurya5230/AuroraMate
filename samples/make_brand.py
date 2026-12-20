@@ -24,6 +24,8 @@ DEFAULTS = {
     "accent_color": [150, 225, 210],
     "splash_duration_ms": 1200,
     "use_custom_image": False,
+    "use_background_image": False,
+    "text_side": "left",
 }
 
 
@@ -129,23 +131,40 @@ def make_icon():
 
 
 def make_splash():
-    """启动画面：左侧图标，右侧应用名 + 标语。内容来自 resources/brand.json。"""
-    cfg = load_brand()
+    """启动画面：内容来自 resources/brand.json。
 
-    # 方式二：用户提供了自己的图片（resources/splash_custom.png），直接采用
+    三种模式（按优先级）：
+      1. 背景图 + 叠字：use_background_image=true，用 splash_bg.png 当背景，
+         文字从配置读取动态叠上——背景好看且文字随时可改（推荐）。
+      2. 自定义整图：use_custom_image=true，直接复制 splash_custom.png
+         （文字已画在图里，不能通过配置改）。
+      3. 程序化绘制：用代码画的极光背景 + 配置文字。
+    """
+    cfg = load_brand()
+    W, H = 720, 300
+    out_path = os.path.join(RES, "splash.png")
+
+    # 方式一：背景图 + 动态叠字（推荐）
+    bg_path = os.path.join(RES, "splash_bg.png")
+    if cfg.get("use_background_image") and os.path.exists(bg_path):
+        canvas = Image.open(bg_path).convert("RGB")
+        canvas = _draw_text(canvas, cfg, W, H, side=cfg.get("text_side", "left"))
+        canvas.save(out_path)
+        print(f"启动画面已生成（背景图+叠字）: {out_path}")
+        return
+
+    # 方式二：用户提供了自己的完整图片，直接采用
     custom = os.path.join(RES, "splash_custom.png")
     if cfg.get("use_custom_image") and os.path.exists(custom):
-        shutil.copy(custom, os.path.join(RES, "splash.png"))
+        shutil.copy(custom, out_path)
         print("启动画面已采用自定义图片: splash_custom.png -> splash.png")
         return
 
-    # 方式一：程序化绘制，文字/颜色读配置
-    W, H = 720, 300
+    # 方式三：程序化绘制，文字/颜色读配置
     canvas = Image.new("RGB", (W, H), (14, 18, 34))
     # 背景加一层极光渐变（拉宽）
     bg = Image.fromarray(aurora_background(300, seed=3), "RGB").resize((W, H))
     canvas = Image.blend(canvas, bg, 0.25)
-    d = ImageDraw.Draw(canvas)
 
     # 左侧图标
     icon_path = os.path.join(RES, "app_icon.png")
@@ -153,18 +172,27 @@ def make_splash():
         icon = Image.open(icon_path).resize((200, 200), Image.LANCZOS)
         canvas.paste(icon, (40, 50), icon)
 
-    # 右侧文字（全部来自配置）
-    x = 280
-    accent = tuple(cfg["accent_color"])
-    d.text((x, 92), cfg["app_name"], fill=(245, 248, 255), font=font(52, bold=True))
-    d.text((x, 165), cfg["tagline"], fill=accent, font=font(22))
-    d.text((x, 210), cfg["version_text"], fill=(150, 160, 185), font=font(16))
-
-    # 底部细线
-    d.line((40, H - 26, W - 40, H - 26), fill=(70, 95, 130), width=1)
-
+    canvas = _draw_text(canvas, cfg, W, H, side="right")
     canvas.save(os.path.join(RES, "splash.png"))
     print(f"启动画面已生成: splash.png（应用名: {cfg['app_name']}）")
+
+
+def _draw_text(canvas, cfg, W, H, side="left"):
+    """把应用名/标语/版本叠到画布上。side 决定文字在左还是右。"""
+    d = ImageDraw.Draw(canvas)
+    accent = tuple(cfg["accent_color"])
+    if side == "left":
+        x = 40
+        d.text((x, 100), cfg["app_name"], fill=(255, 255, 255), font=font(50, bold=True))
+        d.text((x + 2, 165), cfg["tagline"], fill=accent, font=font(20))
+        d.text((x + 2, 205), cfg["version_text"], fill=(190, 200, 220), font=font(15))
+    else:
+        x = 280
+        d.text((x, 92), cfg["app_name"], fill=(245, 248, 255), font=font(52, bold=True))
+        d.text((x, 165), cfg["tagline"], fill=accent, font=font(22))
+        d.text((x, 210), cfg["version_text"], fill=(150, 160, 185), font=font(16))
+    d.line((40, H - 26, W - 40, H - 26), fill=(120, 150, 190, 120), width=1)
+    return canvas
 
 
 if __name__ == "__main__":
