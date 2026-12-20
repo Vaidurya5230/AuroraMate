@@ -31,6 +31,18 @@ ICON_PATH = resource_path("app_icon.png")
 SPLASH_PATH = resource_path("splash.png")
 
 
+def load_splash_duration():
+    """从 resources/brand.json 读取启动画面停留毫秒数，失败用默认 1200。"""
+    try:
+        import json
+        cfg_path = os.path.join(os.path.dirname(SPLASH_PATH), "brand.json")
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            value = int(json.load(f).get("splash_duration_ms", 1200))
+        return max(0, value)
+    except Exception:
+        return 1200
+
+
 def main():
     app = QApplication(sys.argv)
 
@@ -55,8 +67,8 @@ def main():
         if splash is not None:
             splash.finish(window)
 
-    # 让启动画面停留片刻，再显示主窗口
-    QTimer.singleShot(1200, finish_startup)
+    # 让启动画面停留片刻，再显示主窗口（时长可在 brand.json 里改）
+    QTimer.singleShot(load_splash_duration(), finish_startup)
 
     sys.exit(app.exec())
 

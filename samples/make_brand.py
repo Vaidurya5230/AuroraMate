@@ -6,12 +6,36 @@
   resources/splash.png     启动画面
 """
 
+import json
 import math
+import os
+import shutil
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 RES = "D:/Programs/AuroraMate/resources"
+BRAND_CONFIG = os.path.join(RES, "brand.json")
+
+DEFAULTS = {
+    "app_name": "AuroraMate",
+    "tagline": "让每一道光，都恰到好处",
+    "version_text": "v0.1  ·  正在启动...",
+    "accent_color": [150, 225, 210],
+    "splash_duration_ms": 1200,
+    "use_custom_image": False,
+}
+
+
+def load_brand():
+    """读取品牌配置，缺项用默认值补齐。"""
+    cfg = dict(DEFAULTS)
+    try:
+        with open(BRAND_CONFIG, "r", encoding="utf-8") as f:
+            cfg.update(json.load(f))
+    except FileNotFoundError:
+        pass
+    return cfg
 
 
 def font(size, bold=False):
@@ -105,7 +129,17 @@ def make_icon():
 
 
 def make_splash():
-    """启动画面：左侧图标，右侧应用名 + 标语。"""
+    """启动画面：左侧图标，右侧应用名 + 标语。内容来自 resources/brand.json。"""
+    cfg = load_brand()
+
+    # 方式二：用户提供了自己的图片（resources/splash_custom.png），直接采用
+    custom = os.path.join(RES, "splash_custom.png")
+    if cfg.get("use_custom_image") and os.path.exists(custom):
+        shutil.copy(custom, os.path.join(RES, "splash.png"))
+        print("启动画面已采用自定义图片: splash_custom.png -> splash.png")
+        return
+
+    # 方式一：程序化绘制，文字/颜色读配置
     W, H = 720, 300
     canvas = Image.new("RGB", (W, H), (14, 18, 34))
     # 背景加一层极光渐变（拉宽）
@@ -114,20 +148,23 @@ def make_splash():
     d = ImageDraw.Draw(canvas)
 
     # 左侧图标
-    icon = Image.open(f"{RES}/app_icon.png").resize((200, 200), Image.LANCZOS)
-    canvas.paste(icon, (40, 50), icon)
+    icon_path = os.path.join(RES, "app_icon.png")
+    if os.path.exists(icon_path):
+        icon = Image.open(icon_path).resize((200, 200), Image.LANCZOS)
+        canvas.paste(icon, (40, 50), icon)
 
-    # 右侧文字
+    # 右侧文字（全部来自配置）
     x = 280
-    d.text((x, 92), "AuroraMate", fill=(245, 248, 255), font=font(52, bold=True))
-    d.text((x, 165), "让每一道光，都恰到好处", fill=(150, 225, 210), font=font(22))
-    d.text((x, 210), "v0.1  ·  正在启动...", fill=(150, 160, 185), font=font(16))
+    accent = tuple(cfg["accent_color"])
+    d.text((x, 92), cfg["app_name"], fill=(245, 248, 255), font=font(52, bold=True))
+    d.text((x, 165), cfg["tagline"], fill=accent, font=font(22))
+    d.text((x, 210), cfg["version_text"], fill=(150, 160, 185), font=font(16))
 
     # 底部细线
     d.line((40, H - 26, W - 40, H - 26), fill=(70, 95, 130), width=1)
 
-    canvas.save(f"{RES}/splash.png")
-    print("启动画面已生成: splash.png")
+    canvas.save(os.path.join(RES, "splash.png"))
+    print(f"启动画面已生成: splash.png（应用名: {cfg['app_name']}）")
 
 
 if __name__ == "__main__":
