@@ -10,9 +10,12 @@
 
 ## 功能
 
+- **RAW 支持**：直接打开相机 RAW（佳能 CR2/CR3、尼康 NEF、索尼 ARW、DNG 等 800+ 格式），16-bit 线性解码 + ACES filmic 色调映射；白平衡、曝光补偿、高光压缩、胶片曲线都在「调整」页顶部随时可调（仅打开 RAW 时显示），可撤销/重做
 - **全局调整**：亮度、对比度、饱和度、色温、锐化
+- **胶片滤镜**：5 款胶片预设（Portra 400、Gold 200、Velvia 100 等），可调强度、可与其他调整叠加；首次启动会把它们复制到「文档/AuroraMate/LUTs」，所有滤镜都在这个文件夹里，可自由增删或修改 `.cube`，点「刷新」生效，「恢复默认」找回被删的预设
 - **直方图**：实时 RGB 直方图，可分区拖拽调整阴影/中间调/高光
-- **局部调整**：线性渐变、径向渐变、画笔、橡皮擦蒙版
+- **局部调整**：线性渐变、径向渐变、画笔蒙版（擦除在「从蒙版减」模式下拖动即可）；选中区域后可单独调亮度、对比度、饱和度、色温、锐化五项
+- **AI 选区（实验性）**：点一下图片自动选中物体（基于 SAM），支持「新选区 / 加到蒙版 / 从蒙版减」三种合成模式；选中后可直接拖动补画、Shift+拖动擦除，「从蒙版减」模式下拖动即擦除（橡皮），再接局部调整。另有**一键选天空 / 一键选人物**，不用手动点
 - **非破坏性编辑**：原图永不修改，所有调整可回溯
 - **撤销/重做**：Ctrl+Z / Ctrl+Y，带可视化历史步骤列表
 - **裁剪**：预设比例（1:1、16:9、9:16、4:3 等）、自定义比例、旋转裁剪框、拖动调整
@@ -41,6 +44,10 @@ uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 
 Windows 用户也可以直接双击 `run.bat`。
 
+### 可选：启用 AI 选区
+
+AI 选区需要 PyTorch 和 SAM，首次使用才加载，不影响普通修图的启动速度。按 [ai/README.md](ai/README.md) 安装依赖并下载模型权重（约 358MB，不随仓库分发）。没装也能正常用其余功能，点 AI 按钮会给出提示。
+
 ## 项目结构
 
 ```
@@ -56,7 +63,14 @@ engine/              引擎层（纯图像处理，不含界面代码）
   mask.py              蒙版生成与混合
   preview.py           大图预览
   crop.py              裁剪比例计算与执行
+  lut.py               3D LUT 滤镜引擎（解析 .cube + 三线性插值）
+  raw.py               RAW 线性引擎（16-bit 解码 + 曝光/白平衡 + ACES tone mapping）
+ai/                  AI 实验区（按需动态加载，不拖慢启动）
+  sam_engine.py       SAM 封装：点选主体识别
+  smart_mask.py       一键选天空/人物
+  demo_click_segment.py  独立交互 demo
 resources/           图标与启动画面
+  luts/               胶片滤镜预设（.cube，CC BY-SA 4.0，见 CREDITS.md）
 samples/             辅助脚本
 ```
 
@@ -64,12 +78,14 @@ samples/             辅助脚本
 
 ## 技术栈
 
-Python 3.13 · PySide6 (Qt) · Pillow · NumPy · PyInstaller
+Python 3.13 · PySide6 (Qt) · Pillow · NumPy · rawpy (LibRaw) · PyInstaller
 
 ## 计划
 
-- [ ] 智能蒙版（AI 自动识别主体/天空）
-- [ ] 局部调整支持更多参数
+- [x] AI 点选主体识别（SAM：点哪选哪，已接入蒙版分页）
+- [x] AI 一键选天空/人物
+- [x] 局部调整支持亮度/对比度/饱和度/色温/锐化五项
+- [x] RAW 线性工作流（16-bit 解码 + ACES tone mapping）
 - [ ] 蒙版羽化与反相
 - [ ] macOS / Linux 支持
 

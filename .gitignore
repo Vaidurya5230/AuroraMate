@@ -31,6 +31,7 @@ samples/make_splash_candidates.py
 # AI 实验区：模型权重与运行产物体积大，不进仓库（源码保留）
 ai/models/*.pth
 ai/models/*.onnx
+ai/models/*.pt
 ai/data/*
 !ai/data/.gitkeep
 ai/output/*

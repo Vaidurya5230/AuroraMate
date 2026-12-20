@@ -10,9 +10,12 @@ A lightweight desktop photo editor written in Python, covering Lightroom-style c
 
 ## Features
 
+- **RAW support**: open camera RAW directly (Canon CR2/CR3, Nikon NEF, Sony ARW, DNG and 800+ formats) with 16-bit linear decoding and ACES filmic tone mapping; white balance, exposure compensation, highlight recovery and film curve live at the top of the Adjust panel (only shown for RAW files) and are undoable/redoable
 - **Global adjustments**: brightness, contrast, saturation, temperature, sharpness
+- **Film presets**: 5 film simulations (Portra 400, Gold 200, Velvia 100, etc.) with adjustable strength, stackable with other edits; on first run they are copied to Documents/AuroraMate/LUTs — every preset lives there and can be added, deleted or edited as a `.cube` file, with Refresh and Restore Defaults buttons
 - **Histogram**: live RGB histogram with draggable shadow/midtone/highlight zones
-- **Local adjustments**: linear gradient, radial gradient, brush and eraser masks
+- **Local adjustments**: linear gradient, radial gradient and brush masks (erase by dragging in Subtract mode); fine-tune brightness, contrast, saturation, temperature and sharpness inside the selected area
+- **AI selection (experimental)**: click an object to auto-select it (powered by SAM), with new/add/subtract mask modes; drag to paint into the selection, Shift+drag to erase; in subtract mode dragging erases like an eraser, then apply local adjustments directly. Also includes one-click sky / person selection
 - **Non-destructive editing**: original never modified; all edits are reversible
 - **Undo & redo**: Ctrl+Z / Ctrl+Y, with a visual history step list
 - **Crop**: preset ratios (1:1, 16:9, 9:16, 4:3, etc.), custom ratio, rotatable crop box, draggable adjustment
@@ -41,6 +44,10 @@ uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 
 Windows users can simply double-click `run.bat`.
 
+### Optional: enable AI selection
+
+AI selection needs PyTorch and SAM. It is loaded on first use only, so ordinary editing starts fast. Follow [ai/README.md](ai/README.md) to install dependencies and download the model weights (~358 MB, not shipped with the repo). Without them everything else still works; clicking the AI button shows a hint.
+
 ## Project structure
 
 ```
@@ -56,7 +63,14 @@ engine/              engine layer (pure image processing, no UI)
   mask.py              mask generation & blending
   preview.py           large-image preview
   crop.py              crop ratio computation & execution
+  lut.py               3D LUT filter engine (.cube parse + trilinear interpolation)
+  raw.py               RAW linear engine (16-bit decode + exposure/WB + ACES tone mapping)
+ai/                  AI experiments (loaded on demand, no startup cost)
+  sam_engine.py       SAM wrapper: click-to-select segmentation
+  smart_mask.py       one-click sky / person selection
+  demo_click_segment.py  standalone interactive demo
 resources/           icon & splash screen
+  luts/               film filter presets (.cube, CC BY-SA 4.0, see CREDITS.md)
 samples/             helper scripts
 ```
 
@@ -64,12 +78,14 @@ The UI layer and engine layer are separated: the engine only deals with pixels a
 
 ## Tech stack
 
-Python 3.13 · PySide6 (Qt) · Pillow · NumPy · PyInstaller
+Python 3.13 · PySide6 (Qt) · Pillow · NumPy · rawpy (LibRaw) · PyInstaller
 
 ## Roadmap
 
-- [ ] AI-powered smart masks (auto-detect subject / sky)
-- [ ] More local adjustment parameters
+- [x] AI click-to-select subject (SAM, connected to the mask tab)
+- [x] One-click sky / person selection
+- [x] Local adjustments for brightness / contrast / saturation / temperature / sharpness
+- [x] RAW linear workflow (16-bit decode + ACES tone mapping)
 - [ ] Mask feather & invert
 - [ ] macOS / Linux support
 
