@@ -7,7 +7,7 @@
 """
 
 import numpy as np
-from PySide6.QtCore import Qt, QSize, Signal
+from PySide6.QtCore import Qt, QRect, QSize, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
@@ -22,6 +22,8 @@ class PhotoCanvas(QLabel):
     cropChanged = Signal()
     # AI 选区：单击某点请求 SAM 分割。参数 (图片x, 图片y, 是否正点)
     aiClickRequested = Signal(int, int, bool)
+    # 前后对比滑杆被拖动，参数 0~1
+    splitMoved = Signal(float)
 
     TOOL_NONE = "none"
     TOOL_LINEAR = "linear"
@@ -68,6 +70,13 @@ class PhotoCanvas(QLabel):
         self._crop_ratio = (0, 0)   # (宽, 高)，(0,0) 表示自由
         self._crop_drag = None      # 当前拖动类型：'move' 或 'nw/ne/sw/se'
 
+        # 前后对比滑杆：左侧原图、右侧当前调整结果
+        self._compare_pixmap = None
+        self._compare_scaled = None
+        self._split_enabled = False
+        self._split_ratio = 0.5
+        self._split_dragging = False
+
     # ---------- 显示 ----------
 
     def set_image(self, image):
@@ -82,6 +91,44 @@ class PhotoCanvas(QLabel):
         self._pixmap = QPixmap.fromImage(qimage)
         self._rescale()
         self._refresh_display()
+
+    def set_compare_image(self, image):
+        """设置滑杆左侧显示的原图；传 None 清除。"""
+        if image is None:
+            self._compare_pixmap = None
+            self._compare_scaled = None
+        else:
+            w, h = image.size
+            qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
+            self._compare_pixmap = QPixmap.fromImage(qimage)
+            self._compare_scaled = None
+            self._rescale_compare()
+        self._refresh_display()
+
+    def set_split_enabled(self, enabled):
+        self._split_enabled = bool(enabled)
+        self._refresh_display()
+
+    def set_split_ratio(self, ratio):
+        self._split_ratio = max(0.0, min(1.0, float(ratio)))
+        self._refresh_display()
+
+    def split_ratio(self):
+        return self._split_ratio
+
+    def _rescale_compare(self):
+        if self._compare_pixmap is None or self._display_rect is None:
+            return
+        target = QSize(self._display_rect[2], self._display_rect[3])
+        self._compare_scaled = self._compare_pixmap.scaled(
+            target, Qt.KeepAspectRatio, Qt.SmoothTransformation
+        )
+
+    def _split_handle_x(self):
+        if not self._split_enabled or self._display_rect is None:
+            return None
+        dx, dy, dw, dh = self._display_rect
+        return dx + dw * self._split_ratio
 
     def set_mask(self, mask):
         self._mask = None if mask is None else np.array(mask, dtype=np.float32)
@@ -250,6 +297,7 @@ class PhotoCanvas(QLabel):
         y = (self.height() - scaled.height()) // 2
         self._display_rect = (x, y, scaled.width(), scaled.height())
         self._scaled_pixmap = scaled  # 记住缩放后的图，叠加绘制必须基于它
+        self._rescale_compare()
         # 不要在 _rescale 里调 _refresh_display，避免重复缩放；
         # 有叠加内容时由 set_image/set_mask 等显式触发
         self.setPixmap(scaled)
@@ -270,6 +318,20 @@ class PhotoCanvas(QLabel):
         base.fill(QColor("#2b2b2b"))
         painter = QPainter(base)
         painter.drawPixmap(dx, dy, self._scaled_pixmap)
+
+        # 前后对比：分割线左侧改画原图，右侧保持当前调整结果
+        if self._split_enabled and self._compare_scaled is not None:
+            split_x = dx + dw * self._split_ratio
+            painter.save()
+            painter.setClipRect(QRect(dx, dy, max(0, int(split_x - dx)), dh))
+            painter.drawPixmap(dx, dy, self._compare_scaled)
+            painter.restore()
+            painter.setPen(QPen(QColor(255, 255, 255, 230), 2))
+            painter.drawLine(int(split_x), dy, int(split_x), dy + dh)
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QBrush(QColor(255, 255, 255, 230)))
+            mid_y = dy + dh // 2
+            painter.drawEllipse(QRect(int(split_x) - 7, mid_y - 7, 14, 14))
 
         # 蒙版叠加：按蒙版自身尺寸换算到屏幕（低清预览时尺寸与显示图不同）
         if self._show_mask and self._mask is not None:
@@ -341,6 +403,13 @@ class PhotoCanvas(QLabel):
         if pos is None:
             return
 
+        # 对比滑杆的手柄优先于蒙版/裁剪工具
+        if self._split_enabled:
+            handle_x = self._split_handle_x()
+            if handle_x is not None and abs(event.position().x() - handle_x) <= 12:
+                self._split_dragging = True
+                return
+
         if self._crop_mode:
             handle = self._hit_handle(pos)
             if handle is None:
@@ -371,6 +440,20 @@ class PhotoCanvas(QLabel):
     def mouseMoveEvent(self, event):
         if self._image_size is None:
             return
+
+        if self._split_dragging:
+            dx, dy, dw, dh = self._display_rect
+            self._split_ratio = max(0.0, min(1.0, (event.position().x() - dx) / max(1, dw)))
+            self.splitMoved.emit(self._split_ratio)
+            self._refresh_display()
+            return
+        if self._split_enabled:
+            handle_x = self._split_handle_x()
+            if handle_x is not None and abs(event.position().x() - handle_x) <= 12:
+                self.setCursor(Qt.SizeHorCursor)
+            elif not self._crop_mode and self._tool == self.TOOL_NONE:
+                self.setCursor(Qt.ArrowCursor)
+
         pos = self._to_image_pos(event.position())
         if pos is None:
             return
@@ -426,6 +509,9 @@ class PhotoCanvas(QLabel):
         self.maskChanged.emit()
 
     def mouseReleaseEvent(self, event):
+        if self._split_dragging:
+            self._split_dragging = False
+            return
         if self._crop_mode:
             self._crop_drag = None
             self._dragging = False

@@ -68,7 +68,8 @@ def load_cube(path):
     """读取 .cube 文件，返回 LUT 对象。
 
     支持 TITLE、LUT_3D_SIZE、DOMAIN_MIN/MAX、# 注释。
-    .cube 中数据按蓝最快、绿次之、红最慢排列。
+    .cube 规范中数据按红最快、绿次之、蓝最慢排列；加载后统一转成
+    内部 [红, 绿, 蓝] 轴顺序，与 LUT.apply() 的索引一致。
     """
     size = None
     domain_min = np.zeros(3, dtype=np.float32)
@@ -110,8 +111,10 @@ def load_cube(path):
     span[span == 0] = 1.0
     data = (data - domain_min) / span  # 归一到 0~1
 
-    # .cube 存储顺序：红外层、绿中层、蓝内层
-    table = data.reshape(size, size, size, 3)
+    # .cube 规范：红通道变化最快，蓝通道变化最慢。
+    # reshape 后 data[i,j,k] 的 i=蓝、j=绿、k=红；而 apply() 按
+    # table[红,绿,蓝] 取索引，所以把前两个轴对调，修正红蓝交换。
+    table = data.reshape(size, size, size, 3).transpose(2, 1, 0, 3)
     # 用文件名作为显示名（可读的中文名），TITLE 仅作后备
     filename = os.path.splitext(os.path.basename(path))[0]
     name = filename if filename else title
@@ -145,3 +148,40 @@ def load_luts(directory):
             # 单个 LUT 坏了不影响其他预设
             continue
     return results
+
+
+def validate_lut(lut, tolerance=0.12):
+    """检查 LUT 的结构与红蓝轴顺序，返回 (是否通过, 问题列表)。
+
+    这里不要求恒等——风格化 LUT 本来就会改变颜色。只抓两类致命问题：
+    1. 数据损坏（NaN、越界、形状不对）；
+    2. 红蓝轴颠倒（纯红被映射成蓝、纯蓝被映射成红）。
+    第二批内置 LUT 就是靠这道闸门筛查的，避免再次出现反相滤镜。
+    """
+    reasons = []
+    table = np.asarray(lut.table, dtype=np.float32)
+    if table.ndim != 4 or table.shape[3] != 3:
+        return False, ["LUT 表结构不合法"]
+    if table.shape[0] != table.shape[1] or table.shape[1] != table.shape[2]:
+        return False, ["LUT 三个轴尺寸不一致"]
+    if not np.all(np.isfinite(table)):
+        reasons.append("LUT 含无效数值（NaN 或无穷）")
+    if table.min() < -0.05 or table.max() > 1.05:
+        reasons.append("LUT 数值超出 0~1 范围")
+
+    probes = (
+        ("纯红", np.array([[1.0, 0.0, 0.0]], dtype=np.float32), 0, 2),
+        ("纯蓝", np.array([[0.0, 0.0, 1.0]], dtype=np.float32), 2, 0),
+    )
+    for label, color, dominant, other in probes:
+        out = lut.apply(color, 1.0)[0]
+        if out[other] > out[dominant] + tolerance:
+            names = ("红", "绿", "蓝")
+            reasons.append(
+                f"{label}被映射成了偏{names[other]}的颜色，红蓝轴可能颠倒"
+            )
+
+    gray = lut.apply(np.array([[0.5, 0.5, 0.5]], dtype=np.float32), 1.0)[0]
+    if float(gray.max() - gray.min()) > 0.35:
+        reasons.append("中灰被严重染色，可能不是正常的胶片 LUT")
+    return (not reasons), reasons

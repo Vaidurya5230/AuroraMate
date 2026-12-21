@@ -37,6 +37,15 @@ ai/data/*
 ai/output/*
 !ai/output/.gitkeep
 
+# 安装包构建产物（由 .iss / setup_app.py 重新生成，不进仓库）
+# 源码脚本（*.iss、setup_app.py、attach_payload.py、RELEASE_NOTES*.md）仍保留追踪
+installer/build/
+installer/work/
+installer/output/
+installer/app_payload.zip
+installer/AuroraMate_v0.2_Setup.exe
+installer/ChineseSimplified.isl
+
 # 本地推送辅助脚本（环境专用，不进仓库）
 samples/push_curl.sh
 samples/push_via_api.py

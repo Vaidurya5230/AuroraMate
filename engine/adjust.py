@@ -9,6 +9,31 @@ from PIL import Image, ImageFilter
 
 from .image_io import to_bytes
 
+# 色温滑杆是 -100~100 的相对量，界面上额外显示成更直观的 Kelvin。
+# 0 对应日光中性 5500K；-100 是暖钨丝灯 2500K；+100 是冷蓝天 12000K。
+TEMPERATURE_NEUTRAL_K = 5500
+TEMPERATURE_MIN_K = 2500
+TEMPERATURE_MAX_K = 12000
+
+
+def temperature_to_kelvin(amount) -> int:
+    """把色温滑杆值换算成 Kelvin（取整到 10K，方便界面显示）。"""
+    try:
+        value = float(amount)
+    except (TypeError, ValueError):
+        value = 0.0
+    value = max(-100.0, min(100.0, value))
+    if value <= 0:
+        kelvin = TEMPERATURE_NEUTRAL_K + (TEMPERATURE_NEUTRAL_K - TEMPERATURE_MIN_K) * value / 100.0
+    else:
+        kelvin = TEMPERATURE_NEUTRAL_K + (TEMPERATURE_MAX_K - TEMPERATURE_NEUTRAL_K) * value / 100.0
+    return int(round(kelvin / 10.0) * 10)
+
+
+def temperature_kelvin_delta(old, new) -> int:
+    """色温从 old 调到 new，变化了多少 K（带正负号的意义在调用方格式化）。"""
+    return temperature_to_kelvin(new) - temperature_to_kelvin(old)
+
 
 def _as_float_array(image: Image.Image) -> np.ndarray:
     """把图像转成形状为 (高, 宽, 3) 的浮点数组，方便做运算。"""

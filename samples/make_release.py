@@ -7,8 +7,8 @@ one-folder 模式的 exe 依赖旁边的 _internal 目录，
 import os
 import zipfile
 
-DIST = "D:/Programs/AuroraMate/dist/AuroraMate"
-OUT = "D:/Programs/AuroraMate/AuroraMate_v0.1_Windows.zip"
+DIST = "D:/Programs/AuroraMate/dist_new/AuroraMate"
+OUT = "D:/Programs/AuroraMate/AuroraMate_v0.2_Windows.zip"
 
 
 def main():
