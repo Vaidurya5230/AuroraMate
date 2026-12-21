@@ -1,9 +1,9 @@
-; AuroraMate v0.2 Windows 安装包脚本（Inno Setup 6）
-; 用法：ISCC.exe installer/AuroraMate_v0.2.iss
-; 输出：installer/output/AuroraMate_v0.2_Setup.exe
+; AuroraMate v0.3 Windows 安装包脚本（Inno Setup 6）
+; 用法：ISCC.exe installer/AuroraMate_v0.3.iss
+; 输出：installer/output/AuroraMate_v0.3_Setup.exe
 
 #define MyAppName "AuroraMate"
-#define MyAppVersion "0.2"
+#define MyAppVersion "0.3"
 #define MyAppPublisher "Vaidurya"
 #define MyAppURL "https://github.com/Vaidurya5230/AuroraMate"
 #define MyAppExeName "AuroraMate.exe"
@@ -23,7 +23,7 @@ DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
 OutputDir=output
-OutputBaseFilename=AuroraMate_v0.2_Setup
+OutputBaseFilename=AuroraMate_v0.3_Setup
 SetupIconFile=..\resources\app_icon.ico
 Compression=lzma2/max
 SolidCompression=yes

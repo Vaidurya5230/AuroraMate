@@ -8,7 +8,7 @@ import os
 import zipfile
 
 DIST = "D:/Programs/AuroraMate/dist_new/AuroraMate"
-OUT = "D:/Programs/AuroraMate/AuroraMate_v0.2_Windows.zip"
+OUT = "D:/Programs/AuroraMate/AuroraMate_v0.3_Windows.zip"
 
 
 def main():

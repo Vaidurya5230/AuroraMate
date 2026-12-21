@@ -8,9 +8,9 @@ import struct
 import sys
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-EXE = os.path.join(BASE, "build", "AuroraMate_v0.2_Setup.exe")
+EXE = os.path.join(BASE, "build", "AuroraMate_v0.3_Setup.exe")
 ZIP = os.path.join(BASE, "app_payload.zip")
-OUT = os.path.join(BASE, "AuroraMate_v0.2_Setup.exe")
+OUT = os.path.join(BASE, "AuroraMate_v0.3_Setup.exe")
 
 MAGIC = b"AMST"
 

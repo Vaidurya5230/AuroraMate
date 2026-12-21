@@ -32,7 +32,7 @@
 
 ### 方式一：下载发布包（无需 Python）
 
-到 [Releases](../../releases) 下载 `AuroraMate_v0.2_Setup.exe`（安装版）或 `AuroraMate_v0.2_Windows.zip`（便携版）。
+到 [Releases](../../releases) 下载 `AuroraMate_v0.3_Setup.exe`（安装版）或 `AuroraMate_v0.3_Windows.zip`（便携版）。
 
 ### 方式二：从源码运行
 

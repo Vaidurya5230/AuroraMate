@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 APP_NAME = "AuroraMate"
-APP_VERSION = "0.2"
+APP_VERSION = "0.3"
 EXE_NAME = "AuroraMate.exe"
 MAGIC = b"AMST"
 

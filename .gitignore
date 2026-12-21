@@ -43,7 +43,7 @@ installer/build/
 installer/work/
 installer/output/
 installer/app_payload.zip
-installer/AuroraMate_v0.2_Setup.exe
+installer/AuroraMate_v0.3_Setup.exe
 installer/ChineseSimplified.isl
 
 # 本地推送辅助脚本（环境专用，不进仓库）

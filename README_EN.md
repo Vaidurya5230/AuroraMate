@@ -32,7 +32,7 @@ A lightweight desktop photo editor written in Python, covering Lightroom-style c
 
 ### Option 1: Use the release build (no Python needed)
 
-Download `AuroraMate_v0.2_Setup.exe` (installer) or `AuroraMate_v0.2_Windows.zip` (portable) from [Releases](../../releases).
+Download `AuroraMate_v0.3_Setup.exe` (installer) or `AuroraMate_v0.3_Windows.zip` (portable) from [Releases](../../releases).
 
 ### Option 2: Run from source
 
