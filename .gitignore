@@ -6,8 +6,10 @@ env/
 # 打包构建产物（~157MB + ~63MB zip，由源码重新生成）
 build/
 build_new/
+build_v03_final/
 dist/
 dist_new/
+dist_v03_final/
 *.spec.bak
 *.zip
 
