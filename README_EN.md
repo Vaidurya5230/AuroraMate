@@ -21,18 +21,22 @@ A lightweight desktop photo editor written in Python, covering Lightroom-style c
 - **Histogram**: live RGB histogram with draggable shadow/midtone/highlight zones
 - **Local adjustments**: linear gradient, radial gradient and brush masks (erase by dragging in Subtract mode); fine-tune brightness, contrast, saturation, temperature and sharpness inside the selected area
 - **AI selection (experimental)**: click an object to auto-select it (powered by SAM), with new/add/subtract mask modes; drag to paint into the selection, Shift+drag to erase; in subtract mode dragging erases like an eraser, then apply local adjustments directly. Also includes one-click sky / person selection
+- **AI removal (experimental, source only)**: erase whatever the mask covers with LaMa and rebuild the surrounding texture. Inference runs in a background thread, is undoable, and the cleaned image participates in single and batch export. The model and onnxruntime are not shipped in the installer; see `ai/README.md` for setup and limitations
+- **AI super-resolution (experimental, source only)**: a new "AI" tab on the right uses Real-ESRGAN x4plus to export the fully adjusted image at 2× / 4×. Tiled inference with feathered seams, GPU preferred, background thread. The model and onnxruntime are not shipped in the installer; see `ai/README.md`
+- **AI outpainting (experimental, source only)**: the "AI" tab can extend every side of the canvas by 10% / 20% / 30% and let LaMa fill the new area. The original center and existing mask stay in place; the expanded image becomes the new base and is recorded in history, so Ctrl+Z undoes it. It reuses the AI removal model with no extra download; the model and onnxruntime are not shipped in the installer, see `ai/README.md` for setup and limits
+- **Canvas zoom & pan**: Ctrl+mouse wheel zooms around the cursor in any mode. The "Zoom / browse" toggle adds wheel zoom, drag-to-pan and double-click to switch between fit and 2×. It is exclusive with the mask tools, so clicks never trigger AI selection and drags never paint a mask while it is active
 - **Non-destructive editing**: original never modified; all edits are reversible
 - **Undo & redo**: Ctrl+Z / Ctrl+Y, with a visual history step list showing relative deltas such as "Temperature +650 K", "Exposure +0.7 EV", "Saturation -5%" and "Contrast +10%"
 - **Crop**: preset ratios (1:1, 16:9, 9:16, 4:3, etc.), custom ratio, rotatable crop box, draggable adjustment
 - **Export**: adjustable JPEG quality, EXIF preservation, max long-edge scaling; File → Batch Export applies current edits to a whole folder
-- **Tests**: 105 unittest regression tests under `tests/` (adjust/crop/mask/histogram/LUT validation/HSL/white balance/vignette/grain/history labels/export/presets), run `python -m unittest discover -s tests -v`
+- **Tests**: 141 unittest regression tests under `tests/` (adjust/crop/mask/histogram/LUT validation/HSL/white balance/vignette/grain/history labels/export/presets/AI removal/AI super-resolution/AI outpainting/canvas zoom), run `python -m unittest discover -s tests -v`
 - **Large image support**: preview-based editing with full-resolution export, smooth on 6000×4000 photos
 
 ## Quick start
 
 ### Option 1: Use the release build (no Python needed)
 
-Download `AuroraMate_v0.3_Setup.exe` (installer) or `AuroraMate_v0.3_Windows.zip` (portable) from [Releases](../../releases).
+Download `AuroraMate_v0.4_Setup.exe` (installer) or `AuroraMate_v0.4_Windows.zip` (portable) from [Releases](../../releases).
 
 ### Option 2: Run from source
 
@@ -45,11 +49,11 @@ uv venv
 # Install dependencies
 uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 
-# Run
+# Run (with console, useful for errors)
 .venv/Scripts/python.exe main.py
 ```
 
-Windows users can simply double-click `run.bat`.
+On Windows, double-click `run.vbs` to start **without a console window**. The old `run.bat` still works but flashes a console briefly.
 
 ### Optional: enable AI selection
 
@@ -80,7 +84,9 @@ engine/              engine layer (pure image processing, no UI)
 ai/                  AI experiments (loaded on demand, no startup cost)
   sam_engine.py       SAM wrapper: click-to-select segmentation
   smart_mask.py       one-click sky / person selection
+  inpaint_engine.py   LaMa removal engine (local ONNX inference)
   demo_click_segment.py  standalone interactive demo
+  demo_inpaint.py     command-line removal demo
 resources/           icon & splash screen
   luts/               film filter presets (.cube; first 5 CC BY-SA 4.0, see CREDITS.md; 8 procedurally generated)
 tools/                 developer tools

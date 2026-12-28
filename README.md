@@ -21,18 +21,22 @@
 - **直方图**：实时 RGB 直方图，可分区拖拽调整阴影/中间调/高光
 - **局部调整**：线性渐变、径向渐变、画笔蒙版（擦除在「从蒙版减」模式下拖动即可）；选中区域后可单独调亮度、对比度、饱和度、色温、锐化五项
 - **AI 选区（实验性）**：点一下图片自动选中物体（基于 SAM），支持「新选区 / 加到蒙版 / 从蒙版减」三种合成模式；选中后可直接拖动补画、Shift+拖动擦除，「从蒙版减」模式下拖动即擦除（橡皮），再接局部调整。另有**一键选天空 / 一键选人物**，不用手动点
+- **AI 消除（实验性，仅源码版）**：用 LaMa 把蒙版圈出的物体擦掉并按周围纹理补全；后台推理不卡界面、可撤销，消除结果参与单张与批量导出。模型与 onnxruntime 不随安装包分发，配置和效果说明见 `ai/README.md`
+- **AI 超分辨率（实验性，仅源码版）**：右侧新开「AI 功能」页，用 Real-ESRGAN x4plus 把调好色的画面放大到 2× / 4× 并导出新文件；分块羽化拼接、GPU 优先、后台推理不卡界面。模型与 onnxruntime 不随安装包分发，配置和效果说明见 `ai/README.md`
+- **AI 扩图（实验性，仅源码版）**：右侧「AI 功能」页可把画布四周各扩展 10% / 20% / 30%，用 LaMa 补全新区域；原图中心和现有蒙版位置保持不变，扩图后成为新底图并记入历史，可 Ctrl+Z 撤销。与 AI 消除共用模型，不额外下载；模型与 onnxruntime 不随安装包分发，配置和限制见 `ai/README.md`
+- **画布放大浏览**：Ctrl+滚轮在任意模式下以鼠标位置为中心缩放；画布上方的「放大浏览」打开后，滚轮直接缩放、拖动平移、双击切换适应窗口 / 2×。该模式与蒙版工具互斥，开启时单击不会触发 AI 选区、拖动也不会涂蒙版
 - **非破坏性编辑**：原图永不修改，所有调整可回溯
 - **撤销/重做**：Ctrl+Z / Ctrl+Y，带可视化历史步骤列表；每步显示相对增量，例如「色温 +650 K」「曝光 +0.7 EV」「饱和度 -5%」「对比度 +10%」
 - **裁剪**：预设比例（1:1、16:9、9:16、4:3 等）、自定义比例、旋转裁剪框、拖动调整
 - **导出**：JPEG 质量可调、保留原始 EXIF、长边限制缩放；「文件 → 批量导出文件夹」把当前调色套用到整个文件夹
-- **测试**：`tests/` 下 105 项 unittest 回归测试（调整/裁剪/蒙版/直方图/LUT 自检/HSL/白平衡/暗角/颗粒/历史描述/导出/配方），`python -m unittest discover -s tests -v`
+- **测试**：`tests/` 下 141 项 unittest 回归测试（调整/裁剪/蒙版/直方图/LUT 自检/HSL/白平衡/暗角/颗粒/历史描述/导出/配方/AI 消除/AI 超分/AI 扩图/画布缩放），`python -m unittest discover -s tests -v`
 - **大图支持**：预览编辑 + 全分辨率导出，流畅处理 6000×4000 照片
 
 ## 快速开始
 
 ### 方式一：下载发布包（无需 Python）
 
-到 [Releases](../../releases) 下载 `AuroraMate_v0.3_Setup.exe`（安装版）或 `AuroraMate_v0.3_Windows.zip`（便携版）。
+到 [Releases](../../releases) 下载 `AuroraMate_v0.4_Setup.exe`（安装版）或 `AuroraMate_v0.4_Windows.zip`（便携版）。
 
 ### 方式二：从源码运行
 
@@ -45,11 +49,11 @@ uv venv
 # 安装依赖
 uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 
-# 运行
+# 运行（带终端，方便看报错）
 .venv/Scripts/python.exe main.py
 ```
 
-Windows 用户也可以直接双击 `run.bat`。
+Windows 用户双击 `run.vbs` 即可**不弹出终端**启动；旧的 `run.bat` 也能用，但启动时终端会闪一下。
 
 ### 可选：启用 AI 选区
 
@@ -80,7 +84,9 @@ engine/              引擎层（纯图像处理，不含界面代码）
 ai/                  AI 实验区（按需动态加载，不拖慢启动）
   sam_engine.py       SAM 封装：点选主体识别
   smart_mask.py       一键选天空/人物
+  inpaint_engine.py   LaMa 消除引擎（本地 ONNX 推理）
   demo_click_segment.py  独立交互 demo
+  demo_inpaint.py     消除效果命令行 demo
 resources/           图标与启动画面
   luts/               胶片滤镜预设（.cube；前 5 款 CC BY-SA 4.0，见 CREDITS.md；后 8 款程序化生成）
 tools/                开发工具

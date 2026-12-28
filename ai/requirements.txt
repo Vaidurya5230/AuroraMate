@@ -6,3 +6,4 @@ opencv-python>=4.8
 segment-anything>=1.0
 matplotlib>=3.7
 ultralytics>=8.0
+onnxruntime-gpu>=1.16  # 含 CPU 回退；无 NVIDIA 显卡也能用 CPUExecutionProvider

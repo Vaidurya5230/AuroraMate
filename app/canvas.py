@@ -7,7 +7,7 @@
 """
 
 import numpy as np
-from PySide6.QtCore import Qt, QRect, QSize, Signal
+from PySide6.QtCore import Qt, QPointF, QRect, QSize, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
@@ -24,12 +24,15 @@ class PhotoCanvas(QLabel):
     aiClickRequested = Signal(int, int, bool)
     # 前后对比滑杆被拖动，参数 0~1
     splitMoved = Signal(float)
+    # 显示缩放倍率变化（1.0 = 适应窗口）
+    zoomChanged = Signal(float)
 
     TOOL_NONE = "none"
     TOOL_LINEAR = "linear"
     TOOL_RADIAL = "radial"
     TOOL_BRUSH = "brush"
     TOOL_AI = "ai"
+    TOOL_ZOOM = "zoom"   # 浏览模式：拖动平移，单击不触发 AI 选区
 
     # 裁剪框手柄命中区域（图片像素）
     HANDLE = 18
@@ -77,6 +80,13 @@ class PhotoCanvas(QLabel):
         self._split_ratio = 0.5
         self._split_dragging = False
 
+        # 显示缩放（只影响预览，不改动图片本身）
+        self._zoom = 1.0
+        self._max_zoom = 8.0
+        self._offset = (0.0, 0.0)   # 整张显示图左上角在控件里的坐标
+        self._pan_dragging = False
+        self._pan_start = None
+
     # ---------- 显示 ----------
 
     def set_image(self, image):
@@ -89,8 +99,12 @@ class PhotoCanvas(QLabel):
         w, h = image.size
         qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
         self._pixmap = QPixmap.fromImage(qimage)
+        # 换图后回到适应窗口，避免上一张图的放大倍数/平移位置残留
+        self._zoom = 1.0
+        self._offset = (0.0, 0.0)
         self._rescale()
         self._refresh_display()
+        self.zoomChanged.emit(self._zoom)
 
     def set_compare_image(self, image):
         """设置滑杆左侧显示的原图；传 None 清除。"""
@@ -140,7 +154,10 @@ class PhotoCanvas(QLabel):
     def set_tool(self, tool):
         self._tool = tool
         if not self._crop_mode:
-            self.setCursor(Qt.CrossCursor if tool != self.TOOL_NONE else Qt.ArrowCursor)
+            if tool == self.TOOL_ZOOM:
+                self.setCursor(Qt.OpenHandCursor)
+            else:
+                self.setCursor(Qt.CrossCursor if tool != self.TOOL_NONE else Qt.ArrowCursor)
 
     def set_brush_size(self, size):
         self._brush_size = size
@@ -152,6 +169,78 @@ class PhotoCanvas(QLabel):
     def set_show_mask(self, show):
         self._show_mask = show
         self._refresh_display()
+
+    # ---------- 缩放 / 平移 ----------
+
+    def zoom(self):
+        return self._zoom
+
+    def _clamp_offset(self):
+        """放大时限制平移范围；未超出控件时居中，避免图片被拖出视野。"""
+        if self._display_rect is None:
+            return
+        _dx, _dy, dw, dh = self._display_rect
+        x, y = self._offset
+        if dw <= self.width():
+            x = (self.width() - dw) / 2.0
+        else:
+            x = max(self.width() - dw, min(0.0, x))
+        if dh <= self.height():
+            y = (self.height() - dh) / 2.0
+        else:
+            y = max(self.height() - dh, min(0.0, y))
+        self._offset = (x, y)
+        self._display_rect = (int(round(x)), int(round(y)), dw, dh)
+
+    def _image_ratio_at(self, widget_pos):
+        """控件坐标对应图片的归一化位置 (0~1)，不在图片上返回 None。"""
+        if self._display_rect is None or widget_pos is None:
+            return None
+        dx, dy, dw, dh = self._display_rect
+        x, y = widget_pos.x(), widget_pos.y()
+        if not (dx <= x < dx + dw and dy <= y < dy + dh):
+            return None
+        return ((x - dx) / max(1, dw), (y - dy) / max(1, dh))
+
+    def zoom_at(self, factor, anchor=None):
+        """以 anchor（控件坐标）为中心缩放；anchor 为 None 时以画面中心为准。"""
+        if self._pixmap is None:
+            return
+        if anchor is None:
+            anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
+        ratio = self._image_ratio_at(anchor)
+        new_zoom = max(1.0, min(self._max_zoom, self._zoom * float(factor)))
+        if abs(new_zoom - self._zoom) < 1e-6:
+            return
+        self._zoom = new_zoom
+        self._rescale()
+        if ratio is not None:
+            dx, dy, dw, dh = self._display_rect
+            target_x = dx + ratio[0] * dw
+            target_y = dy + ratio[1] * dh
+            self._offset = (
+                self._offset[0] + anchor.x() - target_x,
+                self._offset[1] + anchor.y() - target_y,
+            )
+            self._clamp_offset()
+        self._refresh_display()
+        self.zoomChanged.emit(self._zoom)
+
+    def zoom_in(self):
+        self.zoom_at(1.25)
+
+    def zoom_out(self):
+        self.zoom_at(1.0 / 1.25)
+
+    def reset_zoom(self):
+        """回到适应窗口。"""
+        if self._pixmap is None:
+            return
+        self._zoom = 1.0
+        self._offset = (0.0, 0.0)
+        self._rescale()
+        self._refresh_display()
+        self.zoomChanged.emit(self._zoom)
 
     # ---------- 裁剪框 ----------
 
@@ -290,12 +379,23 @@ class PhotoCanvas(QLabel):
         target = avail - QSize(self.PADDING * 2, self.PADDING * 2)
         if target.width() < 1 or target.height() < 1:
             return
-        scaled = self._pixmap.scaled(
-            target, Qt.KeepAspectRatio, Qt.SmoothTransformation
+        # 先算出适应窗口的尺寸，放大时再从原始 pixmap 重采样，
+        # 而不是把已经缩小过的图拉大，这样放大后仍然清晰。
+        fit = self._pixmap.scaled(target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        if self._zoom <= 1.001:
+            scaled = fit
+            self._offset = (0.0, 0.0)
+        else:
+            size = QSize(
+                max(1, int(round(fit.width() * self._zoom))),
+                max(1, int(round(fit.height() * self._zoom))),
+            )
+            scaled = self._pixmap.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self._display_rect = (
+            int(round(self._offset[0])), int(round(self._offset[1])),
+            scaled.width(), scaled.height(),
         )
-        x = (self.width() - scaled.width()) // 2
-        y = (self.height() - scaled.height()) // 2
-        self._display_rect = (x, y, scaled.width(), scaled.height())
+        self._clamp_offset()
         self._scaled_pixmap = scaled  # 记住缩放后的图，叠加绘制必须基于它
         self._rescale_compare()
         # 不要在 _rescale 里调 _refresh_display，避免重复缩放；
@@ -399,6 +499,16 @@ class PhotoCanvas(QLabel):
             return
         if event.button() != Qt.LeftButton:
             return
+
+        # 放大浏览模式：拖动只平移画面，绝不进入 AI 选区/画笔/裁剪
+        if self._tool == self.TOOL_ZOOM:
+            if self._zoom <= 1.001:
+                return
+            self._pan_dragging = True
+            self._pan_start = (event.position().x(), event.position().y())
+            self.setCursor(Qt.ClosedHandCursor)
+            return
+
         pos = self._to_image_pos(event.position())
         if pos is None:
             return
@@ -439,6 +549,15 @@ class PhotoCanvas(QLabel):
 
     def mouseMoveEvent(self, event):
         if self._image_size is None:
+            return
+
+        if self._tool == self.TOOL_ZOOM and self._pan_dragging:
+            dx = event.position().x() - self._pan_start[0]
+            dy = event.position().y() - self._pan_start[1]
+            self._offset = (self._offset[0] + dx, self._offset[1] + dy)
+            self._pan_start = (event.position().x(), event.position().y())
+            self._clamp_offset()
+            self._refresh_display()
             return
 
         if self._split_dragging:
@@ -509,6 +628,11 @@ class PhotoCanvas(QLabel):
         self.maskChanged.emit()
 
     def mouseReleaseEvent(self, event):
+        if self._tool == self.TOOL_ZOOM and self._pan_dragging:
+            self._pan_dragging = False
+            self._pan_start = None
+            self.setCursor(Qt.OpenHandCursor)
+            return
         if self._split_dragging:
             self._split_dragging = False
             return
@@ -542,6 +666,27 @@ class PhotoCanvas(QLabel):
             pos = self._last_point
         self._dragging = False
         self.maskDragFinished.emit()
+
+    def wheelEvent(self, event):
+        """Ctrl+滚轮缩放；放大浏览模式下滚轮也可直接缩放。"""
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        if not (event.modifiers() & Qt.ControlModifier or self._tool == self.TOOL_ZOOM):
+            event.ignore()
+            return
+        self.zoom_at(1.15 if delta > 0 else 1.0 / 1.15, event.position())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        """放大浏览模式下双击：适应窗口 ↔ 2×，快速来回切换。"""
+        if self._tool == self.TOOL_ZOOM and event.button() == Qt.LeftButton:
+            if self._zoom > 1.001:
+                self.reset_zoom()
+            else:
+                self.zoom_at(2.0, event.position())
+            return
+        super().mouseDoubleClickEvent(event)
 
     def _paint_at(self, pos, _unused, erase=None):
         if erase is None:

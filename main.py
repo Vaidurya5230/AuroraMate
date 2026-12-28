@@ -32,15 +32,15 @@ SPLASH_PATH = resource_path("splash.png")
 
 
 def load_splash_duration():
-    """从 resources/brand.json 读取启动画面停留毫秒数，失败用默认 1200。"""
+    """从 resources/brand.json 读取启动画面停留毫秒数，失败用默认 800。"""
     try:
         import json
         cfg_path = os.path.join(os.path.dirname(SPLASH_PATH), "brand.json")
         with open(cfg_path, "r", encoding="utf-8") as f:
-            value = int(json.load(f).get("splash_duration_ms", 1200))
+            value = int(json.load(f).get("splash_duration_ms", 800))
         return max(0, value)
     except Exception:
-        return 1200
+        return 800
 
 
 def main():
