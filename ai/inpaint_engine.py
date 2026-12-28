@@ -48,7 +48,13 @@ class Inpainter:
         self.model_path = model_path or DEFAULT_MODEL_PATH
         self._session = None
         self._output_scale = 255.0
+        self._force_cpu = False
         self._lock = threading.Lock()
+
+    def set_force_cpu(self, enabled: bool = True):
+        """释放当前会话并强制之后只用 CPU（GPU 推理失败时降级用）。"""
+        self._force_cpu = bool(enabled)
+        self._session = None
 
     def available(self) -> bool:
         """依赖和模型文件是否齐全，供界面给出友好提示。"""
@@ -72,13 +78,14 @@ class Inpainter:
             opts = ort.SessionOptions()
             opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 4))
             providers = ["CPUExecutionProvider"]
-            try:
-                import torch
-                available = ort.get_available_providers()
-                if torch.cuda.is_available() and "CUDAExecutionProvider" in available:
-                    providers.insert(0, "CUDAExecutionProvider")
-            except Exception:
-                pass
+            if not self._force_cpu:
+                try:
+                    import torch
+                    available = ort.get_available_providers()
+                    if torch.cuda.is_available() and "CUDAExecutionProvider" in available:
+                        providers.insert(0, "CUDAExecutionProvider")
+                except Exception:
+                    pass
             try:
                 self._session = ort.InferenceSession(self.model_path, opts, providers=providers)
             except Exception:

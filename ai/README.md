@@ -7,7 +7,27 @@
 - `data/`    — 训练/测试图片
 - `output/`  — 运行结果
 
-## 环境
+## 一键启用（推荐，新手直接用这个）
+
+双击项目根目录的 **`一键启用 AI.bat`**，脚本会自动：
+
+1. 检测 NVIDIA 显卡，用清华镜像安装 GPU 版或 CPU 版 `onnxruntime`（无显卡自动装 CPU 版）
+2. 验证 CUDA 是否真的可用；若驱动/DLL 不匹配，自动卸掉 GPU 版换 CPU 版
+3. 下载 LaMa（199 MB，消除/扩图）、Real-ESRGAN x4plus（64 MB，超分）与 SCUNet（70 MB，降噪）模型，逐个校验 SHA-256；已校验通过的文件自动跳过
+4. 错误时给出中文修复步骤，不需要手动敲命令
+
+命令行可选参数：
+
+```bash
+.venv/Scripts/python.exe tools/setup_ai.py --full    # 额外安装 AI 选区所需的 torch/SAM/YOLO
+.venv/Scripts/python.exe tools/setup_ai.py --cpu     # 强制只用 CPU 版
+```
+
+> AI 消除、超分、扩图只需要核心依赖；「AI 选区」需要 `--full` 安装 torch / SAM / YOLO。
+
+另外，AI 推理时若显卡显存不足或 CUDA 出错，程序会**自动切换到 CPU 重试一次**，并在状态栏提示；仍失败才会弹出带具体修复步骤的中文错误框。
+
+## 手动环境配置
 
 依赖装在项目根目录的 `.venv` 里，和主程序共用同一个虚拟环境。
 
@@ -110,7 +130,7 @@ curl -L -o ai/models/lama_fp32.onnx "https://hf-mirror.com/Carve/LaMa-ONNX/resol
 
 ### AI 超分辨率（Real-ESRGAN x4plus）
 
-主程序右侧新增「AI 功能」分页，第一项就是 AI 超分；AI 降噪留待以后再加。模型用
+主程序右侧「AI 功能」分页的第一项就是 AI 超分。模型用
 [anakhiu/realesrgan-onnx](https://huggingface.co/anakhiu/realesrgan-onnx) 导出的
 Real-ESRGAN x4plus（RRDBNet，4×），代码为 BSD-3-Clause，推理完全在本机进行。
 
@@ -142,11 +162,30 @@ curl -L -o ai/models/realesrgan_x4plus.onnx "https://hf-mirror.com/anakhiu/reale
 - LaMa 固定 512×512 输入，适合小幅 / 中幅扩展（10%~20% 较自然）；30% 或很大的原图可能出现边缘偏软、重复纹理或镜像感，属于模型推测，不能保证与真实场景一致
 - 与 AI 消除一样，模型权重不进 Git，安装包也不含模型和 onnxruntime，**只有源码版可用**
 
+### AI 降噪（SCUNet）
+
+主程序「AI 功能」页的「AI 降噪 · SCUNet」，去除高 ISO 噪点与颗粒；模型来自
+[Rennart/RennartDenoise-onnx](https://huggingface.co/Rennart/RennartDenoise-onnx) 的
+`denoise/scunet_color_real_psnr.onnx`（源自 Kai Zhang 等 cszn/SCUNet，MIT 许可，单文件免外部权重）。
+
+模型下载（约 70 MB，SHA-256：`491954851e54f935009918d5ccd4dde2d22e930da3c251877ebdafa2c204bcf9`）：
+
+```bash
+curl -L -o ai/models/scunet_color_real_psnr.onnx "https://hf-mirror.com/Rennart/RennartDenoise-onnx/resolve/main/denoise/scunet_color_real_psnr.onnx?download=true"
+```
+
+输入 `[1,3,H,W]` float32 0~1、输出同形，任意尺寸；引擎按 256px 分块 + 32px 重叠羽化拼接。
+强度滑杆 0~100 控制去噪结果与原图的混合比例；600 万像素以上的大图先在缩小图上求「噪声残差」
+再缩放叠回原图，既控制显存/耗时又保留原图真实细节。降噪结果成为新底图并记入历史，可 Ctrl+Z 撤销；
+与超分、扩图互斥启用，避免同时占用显卡。实测 600×400 加噪图约 3.9 秒（GPU）。
+
 ## 文件说明
 - `sam_engine.py` — 封装 SAM 的引擎：set_image / click / click_multi（不叫 segment_anything，避免和官方包重名冲突）
 - `smart_mask.py` — 一键选区：天空颜色启发式 / 人物 YOLO 检测 + SAM 精修
 - `inpaint_engine.py` — LaMa 消除引擎：蒙版裁剪/缩放推理/融合回原图，懒加载
 - `outpaint_engine.py` — LaMa 扩图引擎：反射预填充 + 外圈修复 + 边界平滑，中心像素保持
 - `upscale_engine.py` — Real-ESRGAN x4plus 超分引擎：2×/4×、分块羽化拼接、GPU 优先
+- `denoise_engine.py` — SCUNet 降噪引擎：分块羽化拼接、噪声残差大图路径、GPU 优先
+- `fallback.py` — GPU→CPU 自动降级与中文修复指引
 - `demo_click_segment.py` — 交互式选区 demo
 - `demo_inpaint.py` — 命令行消除效果 demo，输出前后对比图

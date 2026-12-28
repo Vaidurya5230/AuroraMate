@@ -4,10 +4,9 @@ import os
 import shutil
 import sys
 import time
-from dataclasses import dataclass
 
 import numpy as np
-from PySide6.QtCore import Qt, QStandardPaths, QTimer, QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QStandardPaths, QTimer, QUrl
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -29,7 +28,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QScrollArea,
-    QSlider,
+    QSplitter,
     QSpinBox,
     QTabWidget,
     QToolButton,
@@ -48,6 +47,7 @@ from engine.adjust import (
     temperature_to_kelvin,
 )
 from engine.crop import PRESETS, apply_crop, crop_mask, fit_ratio_box
+from engine.extra import DEFAULT_EXTRA, normalize_extra
 from engine.grain import apply_grain_to_image
 from engine.hsl import HSL_CHANNELS, adjust_hsl, normalize_hsl_values
 from engine.image_io import load_rgb, read_exif, save_image
@@ -58,8 +58,19 @@ from engine.white_balance import (
     apply_white_balance, describe_gains, estimate_white_balance, normalize_gains,
 )
 
+from .ai_panel import AIPanelMixin
+from .extra_panel import ExtraPanelMixin
+from .ai_workers import InpaintWorker, OutpaintWorker, UpscaleWorker, ensure_ai_path as _ensure_ai_path
+from .adjust_slider import AdjustSlider, install_wheel_arm_guard
 from .canvas import PhotoCanvas
 from .histogram_widget import HistogramWidget
+from .history import (
+    ADJUST_UNITS,
+    MAX_HISTORY_STEPS,
+    HistoryStep,
+    describe_change_delta,
+    trim_history,
+)
 
 ADJUSTMENTS = (
     ("亮度", "brightness", -255, 255),
@@ -85,22 +96,6 @@ ADJUST_FUNCS = {
     "temperature": adjust_temperature,
     "sharpness": adjust_sharpness,
 }
-# 历史步骤里显示的单位：色温单独换算成 K，其余用百分比或纯数字
-ADJUST_UNITS = {
-    "亮度": "", "对比度": "%", "饱和度": "%", "色温": "", "锐化": "",
-    "阴影": "%", "中间调": "%", "高光": "%",
-}
-
-
-def _format_change_delta(name, before, after, prefix=""):
-    """把一次参数变化写成历史描述，例如「色温 +650 K」「饱和度 -10%」。"""
-    if before == after:
-        return ""
-    if name == "色温":
-        return f"{prefix}色温 {temperature_kelvin_delta(before, after):+d} K"
-    delta = after - before
-    return f"{prefix}{name} {delta:+d}{ADJUST_UNITS.get(name, '')}"
-
 
 TOOLS = (
     ("关闭", PhotoCanvas.TOOL_NONE),
@@ -111,114 +106,13 @@ TOOLS = (
 )
 
 
-@dataclass
-class HistoryStep:
-    """一步历史：全局状态 + 局部调整参数组 + 蒙版副本 + 图像引用 + 描述。
-
-    image_ref 指向该步骤对应的 (full, preview, fast) 三图组，
-    普通步骤共享同一引用，裁剪步骤指向新图组——撤销/跳转时能恢复正确图像。
-    """
-
-    state: tuple
-    local: tuple  # (亮度, 对比度, 饱和度, 色温, 锐化)，与 ADJUSTMENTS 顺序一致
-    mask: object  # numpy 数组副本或 None
-    label: str
-    image_ref: object = None  # (full, preview, fast) 元组，共享引用
-    filter: object = None  # (LUT 名, 强度 0~100) 或 None
-    raw: object = None  # engine.raw.RawParams 副本，RAW 参数变更时可撤销
-    hsl: object = None  # 24 个整数，HSL 八色调整；None 兼容旧历史
-    wb: object = None  # (R, G, B) 一键白平衡增益或 None
-    effects: object = None  # 六项效果参数；None 兼容旧历史
+def _format_change_delta(name, before, after, prefix=""):
+    """兼容旧调用：实际描述逻辑在 app.history。"""
+    return describe_change_delta(name, before, after, prefix)
 
 
-class InpaintWorker(QThread):
-    """后台跑 LaMa 消除，避免几秒的推理把界面卡死。
+class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
 
-    结果通过信号回主线程；worker 内不碰任何 Qt 控件。
-    """
-
-    finishedWithImage = Signal(object, float)  # (修复后的 PIL 图, 耗时秒)
-    failed = Signal(str)
-
-    def __init__(self, image, mask, parent=None):
-        super().__init__(parent)
-        self._image = image  # 全分辨率 PIL.Image 副本
-        self._mask = mask    # 同尺寸 float32 蒙版副本
-
-    def run(self):
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            mod = importlib.import_module("ai.inpaint_engine")
-            t0 = time.perf_counter()
-            result = mod.inpaint(self._image, self._mask)
-            self.finishedWithImage.emit(result, time.perf_counter() - t0)
-        except Exception as e:
-            self.failed.emit(str(e))
-
-
-class OutpaintWorker(QThread):
-    """后台跑 LaMa 扩图，避免模型加载和推理卡住界面。"""
-
-    finishedWithImage = Signal(object, float)  # (扩展后的 PIL 图, 耗时秒)
-    failed = Signal(str)
-
-    def __init__(self, image, ratio, parent=None):
-        super().__init__(parent)
-        self._image = image  # 全分辨率底图副本
-        self._ratio = ratio
-
-    def run(self):
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            mod = importlib.import_module("ai.outpaint_engine")
-            t0 = time.perf_counter()
-            result = mod.outpaint(self._image, self._ratio)
-            self.finishedWithImage.emit(result, time.perf_counter() - t0)
-        except Exception as e:
-            self.failed.emit(str(e))
-
-
-class UpscaleWorker(QThread):
-    """后台跑 Real-ESRGAN 超分并保存文件，不让长时间推理卡住界面。"""
-
-    progressChanged = Signal(int, int)  # (已完成块数, 总块数)
-    finishedWithFile = Signal(str, float)  # (输出路径, 耗时秒)
-    failed = Signal(str)
-
-    def __init__(self, image, scale, path, quality, parent=None):
-        super().__init__(parent)
-        self._image = image      # 已应用全部调整的全分辨率 PIL 图副本
-        self._scale = scale
-        self._path = path
-        self._quality = quality
-
-    def run(self):
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            mod = importlib.import_module("ai.upscale_engine")
-
-            def on_progress(done, total):
-                self.progressChanged.emit(done, total)
-
-            t0 = time.perf_counter()
-            result = mod.upscale(self._image, self._scale, progress=on_progress)
-            from engine.image_io import save_image
-            save_image(result, self._path, quality=self._quality)
-            self.finishedWithFile.emit(self._path, time.perf_counter() - t0)
-        except Exception as e:
-            self.failed.emit(str(e))
-
-
-class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("AuroraMate")
@@ -261,46 +155,9 @@ class MainWindow(QMainWindow):
         self._ai_image_id = None    # 已喂给 SAM 的预览图 id，换图/裁剪后重新 set_image
         self._ai_busy = False       # 分割进行中，防止连点
 
-        # AI 消除：后台推理线程 + 可用性检查（打包版默认不带模型和 onnxruntime）
-        self._inpaint_worker = None
-        self._inpaint_source_id = None  # 发起消除时的底图 id，换图后丢弃过期结果
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            inpaint_mod = importlib.import_module("ai.inpaint_engine")
-            self._inpaint_available = inpaint_mod.Inpainter().available()
-        except Exception:
-            self._inpaint_available = False
-
-        # AI 超分：模型和 onnxruntime 都齐全才开放按钮，保持 AI 模块可选
-        self._upscale_worker = None
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            upscale_mod = importlib.import_module("ai.upscale_engine")
-            self._upscale_available = upscale_mod.Upscaler().available()
-        except Exception:
-            self._upscale_available = False
-
-        # AI 扩图：与 AI 消除共用 LaMa 模型，同样按可选模块处理
-        self._outpaint_worker = None
-        self._outpaint_source_id = None
-        self._outpaint_pad = (0, 0)
-        self._outpaint_ratio = 0.2
-        self._outpaint_mask_full = None
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            outpaint_mod = importlib.import_module("ai.outpaint_engine")
-            self._outpaint_available = outpaint_mod.Outpainter().available()
-        except Exception:
-            self._outpaint_available = False
+        self._init_ai_state()
+        self._init_extra_state()
+        self._wheel_arm_guard = install_wheel_arm_guard(self)
 
         # 滤镜状态：LUT 预设懒加载，当前选中项 + 强度
         self._luts = {}             # 显示名 -> LUT 对象
@@ -352,9 +209,16 @@ class MainWindow(QMainWindow):
         zoom_out_btn.clicked.connect(self._canvas.zoom_out)
         fit_btn = QPushButton("适应窗口")
         fit_btn.clicked.connect(self._canvas.reset_zoom)
+        self._navigator_toggle = QToolButton()
+        self._navigator_toggle.setText("导航器")
+        self._navigator_toggle.setCheckable(True)
+        self._navigator_toggle.setChecked(True)
+        self._navigator_toggle.setToolTip("显示/隐藏右下角的全图导航器小窗")
+        self._navigator_toggle.toggled.connect(self._canvas.set_navigator_visible)
         zoom_row.addWidget(zoom_in_btn)
         zoom_row.addWidget(zoom_out_btn)
         zoom_row.addWidget(fit_btn)
+        zoom_row.addWidget(self._navigator_toggle)
         zoom_row.addStretch()
         self._zoom_label = QLabel("适应窗口")
         zoom_row.addWidget(self._zoom_label)
@@ -404,6 +268,7 @@ class MainWindow(QMainWindow):
         wb_row.addWidget(self._clear_wb_button)
         wb_row.addWidget(self._wb_label, stretch=1)
         adjust_layout.addWidget(wb_group)
+        self._build_auto_tone_group(adjust_layout)
 
         # RAW 原始参数：只在打开 RAW 时显示，改动会重新解码底层图像
         from engine.raw import WB_LABELS, WB_MODES
@@ -423,7 +288,7 @@ class MainWindow(QMainWindow):
             ("tone_strength", "胶片曲线", 0, 100, 100),
         )
         for key, caption, low, high, default in raw_specs:
-            slider = QSlider(Qt.Horizontal)
+            slider = AdjustSlider(Qt.Horizontal)
             slider.setRange(low, high)
             slider.setValue(default)
             slider.valueChanged.connect(self._on_raw_slider_changed)
@@ -462,6 +327,8 @@ class MainWindow(QMainWindow):
                 )
                 basic_layout.addWidget(self._temp_label)
         self._update_temperature_label()
+        # 清晰度与去雾紧跟在锐化后面，同属「基础」分组
+        self._build_basic_extra_sliders(basic_layout)
         adjust_layout.addWidget(basic_group)
 
         self._reset_button = QPushButton("重置")
@@ -497,7 +364,7 @@ class MainWindow(QMainWindow):
         self._hsl_sliders = {}
         self._hsl_labels = {}
         for caption, part in (("色相", "h"), ("饱和度", "s"), ("明亮度", "l")):
-            slider = QSlider(Qt.Horizontal)
+            slider = AdjustSlider(Qt.Horizontal)
             slider.setRange(-100, 100)
             slider.setValue(0)
             slider.valueChanged.connect(self._on_hsl_changed)
@@ -525,6 +392,8 @@ class MainWindow(QMainWindow):
         hsl_note.setStyleSheet("color: #888;")
         hsl_layout.addWidget(hsl_note)
         adjust_layout.addWidget(hsl_group)
+
+        self._build_extra_controls(adjust_layout)
 
         adjust_layout.addStretch()
         self._adjust_page = adjust_page
@@ -618,7 +487,7 @@ class MainWindow(QMainWindow):
         self._local_sliders = {}
         self._local_labels = {}
         for name, key, low, high in ADJUSTMENTS:
-            slider = QSlider(Qt.Horizontal)
+            slider = AdjustSlider(Qt.Horizontal)
             slider.setRange(low, high)
             slider.setValue(0)
             slider.valueChanged.connect(self._on_local_changed)
@@ -629,7 +498,7 @@ class MainWindow(QMainWindow):
             self._local_labels[key] = label
             mask_layout.addLayout(self._slider_row(f"局部{name}", slider, label))
 
-        self._brush_slider = QSlider(Qt.Horizontal)
+        self._brush_slider = AdjustSlider(Qt.Horizontal)
         self._brush_slider.setRange(5, 150)
         self._brush_slider.setValue(40)
         self._brush_slider.valueChanged.connect(
@@ -685,6 +554,7 @@ class MainWindow(QMainWindow):
         crop_action_row.addWidget(self._rotate_crop_button)
         crop_action_row.addWidget(self._apply_crop_button)
         crop_layout.addLayout(crop_action_row)
+        self._build_transform_controls(crop_layout)
         crop_layout.addStretch()
         self._tabs.addTab(crop_page, "裁剪")
         self._tabs.addTab(mask_page, "蒙版")
@@ -787,82 +657,7 @@ class MainWindow(QMainWindow):
 
         self._tabs.addTab(effects_page, "效果")
 
-        # ===== 分页：AI 功能（可选模块，模型和依赖齐全才开放）=====
-        ai_page = QWidget()
-        ai_layout = QVBoxLayout(ai_page)
-
-        sr_group = QGroupBox("AI 超分辨率 · Real-ESRGAN x4plus")
-        sr_layout = QVBoxLayout(sr_group)
-        sr_layout.addWidget(QLabel(
-            "把当前调整后的画面按原尺寸放大，推理只在本机进行，不上传图片。"
-            "超分是智能补细节，不能还原真实丢失的内容。"
-        ))
-        self._upscale_status = QLabel("")
-        self._upscale_status.setWordWrap(True)
-        self._upscale_status.setStyleSheet("color: #888;")
-        sr_layout.addWidget(self._upscale_status)
-
-        scale_row = QHBoxLayout()
-        scale_row.addWidget(QLabel("放大倍率"))
-        self._upscale_choice = QComboBox()
-        self._upscale_choice.addItem("2×（适合屏幕查看）", 2)
-        self._upscale_choice.addItem("4×（适合打印 / 裁切）", 4)
-        self._upscale_choice.setCurrentIndex(1)
-        scale_row.addWidget(self._upscale_choice, stretch=1)
-        sr_layout.addLayout(scale_row)
-
-        self._upscale_button = QPushButton("AI 超分导出...")
-        self._upscale_button.clicked.connect(self._on_ai_upscale)
-        sr_layout.addWidget(self._upscale_button)
-        sr_layout.addWidget(QLabel(
-            "导出的是新文件，不会改动当前编辑；大图分块处理，可能需要十几秒。"
-        ))
-        ai_layout.addWidget(sr_group)
-
-        outpaint_group = QGroupBox("AI 扩图 · LaMa")
-        self._outpaint_group = outpaint_group
-        outpaint_layout = QVBoxLayout(outpaint_group)
-        outpaint_desc = QLabel(
-            "把画布四周向外扩展，模型补全新区域；原图内容保留不变，"
-            "推理只在本机进行。"
-        )
-        outpaint_desc.setWordWrap(True)
-        outpaint_layout.addWidget(outpaint_desc)
-        self._outpaint_status = QLabel("")
-        self._outpaint_status.setWordWrap(True)
-        self._outpaint_status.setStyleSheet("color: #888;")
-        outpaint_layout.addWidget(self._outpaint_status)
-
-        pad_row = QHBoxLayout()
-        pad_row.addWidget(QLabel("四周各扩展"))
-        self._outpaint_choice = QComboBox()
-        self._outpaint_choice.addItem("10%（小幅）", 0.1)
-        self._outpaint_choice.addItem("20%（推荐）", 0.2)
-        self._outpaint_choice.addItem("30%（大幅）", 0.3)
-        self._outpaint_choice.setCurrentIndex(1)
-        pad_row.addWidget(self._outpaint_choice, stretch=1)
-        outpaint_layout.addLayout(pad_row)
-
-        self._outpaint_button = QPushButton("AI 扩图")
-        self._outpaint_button.clicked.connect(self._on_ai_outpaint)
-        outpaint_layout.addWidget(self._outpaint_button)
-        outpaint_hint = QLabel(
-            "扩图会增大画布并成为新底图，可 Ctrl+Z 撤销；"
-            "大幅扩展的边缘细节由模型推测。"
-        )
-        outpaint_hint.setWordWrap(True)
-        outpaint_layout.addWidget(outpaint_hint)
-        ai_layout.addWidget(outpaint_group)
-
-        denoise_group = QGroupBox("AI 降噪")
-        denoise_layout = QVBoxLayout(denoise_group)
-        denoise_layout.addWidget(QLabel("后续版本开放，敬请期待。"))
-        ai_layout.addWidget(denoise_group)
-        ai_layout.addStretch()
-
-        self._tabs.addTab(ai_page, "AI 功能")
-        self._update_upscale_controls()
-        self._update_outpaint_controls()
+        self._build_ai_page()
 
         self._load_filter_presets()
         self._load_preset_list()
@@ -878,19 +673,39 @@ class MainWindow(QMainWindow):
         left_widget.setMinimumWidth(180)
         left_widget.setMaximumWidth(260)
 
-        # 右侧：工作区分页（调整 / 蒙版 / 裁剪 / 滤镜）
+        # 中栏与右栏之间用可拖动分隔条，右侧宽度可在 260~560px 间自由调整
+        RIGHT_MIN_WIDTH = 260
+        RIGHT_MAX_WIDTH = 560
+        center_widget = QWidget()
+        center_widget.setLayout(center)
+
+        # 右侧：工作区分页（调整 / 裁剪 / 蒙版 / 滤镜 / 效果 / AI 功能）
         right_panel = QVBoxLayout()
         right_panel.addWidget(self._tabs)
         right_widget = QWidget()
         right_widget.setLayout(right_panel)
-        right_widget.setMinimumWidth(260)
-        right_widget.setMaximumWidth(320)
+        right_widget.setMinimumWidth(RIGHT_MIN_WIDTH)
+        right_widget.setMaximumWidth(RIGHT_MAX_WIDTH)
 
-        # 三栏：左历史 | 中画布+直方图 | 右工作区
+        self._main_splitter = QSplitter(Qt.Horizontal)
+        self._main_splitter.setChildrenCollapsible(False)
+        self._main_splitter.setHandleWidth(6)
+        self._main_splitter.addWidget(center_widget)
+        self._main_splitter.addWidget(right_widget)
+        self._main_splitter.setStretchFactor(0, 1)
+        self._main_splitter.setStretchFactor(1, 0)
+        self._main_splitter.setSizes([
+            max(400, self.width() - 180 - 320), 320
+        ])
+        self._main_splitter.setStyleSheet(
+            "QSplitter::handle { background: #e5e7eb; }"
+            "QSplitter::handle:hover { background: #93c5fd; }"
+        )
+
+        # 三栏：左历史 | (中画布+直方图 | 可拖动分隔条 | 右工作区)
         layout = QHBoxLayout()
         layout.addWidget(left_widget)
-        layout.addLayout(center, stretch=1)
-        layout.addWidget(right_widget)
+        layout.addWidget(self._main_splitter, stretch=1)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
@@ -901,7 +716,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("就绪")
 
     def _make_slider(self, low, high):
-        slider = QSlider(Qt.Horizontal)
+        slider = AdjustSlider(Qt.Horizontal)
         slider.setRange(low, high)
         slider.setValue(0)
         slider.valueChanged.connect(self._on_adjust)
@@ -999,16 +814,19 @@ class MainWindow(QMainWindow):
         cur_wb = getattr(cur, "wb", None)
         effects_now = self._current_effects()
         cur_effects = tuple(getattr(cur, "effects", None) or DEFAULT_EFFECTS)
+        extra_now = self._current_extra()
+        cur_extra = getattr(cur, "extra", None)
         if not force and state == cur.state and local == cur.local and filt == cur.filter \
                 and self._raw_equal(raw_now, cur_raw) \
                 and hsl_now == cur_hsl and wb_now == cur_wb and effects_now == cur_effects \
+                and extra_now == normalize_extra(cur_extra) \
                 and self._masks_equal(mask, cur.mask) and same_images:
             return
         self._history = self._history[: self._history_index + 1]
         self._history.append(
             HistoryStep(
                 state, local, mask, label, image_ref, filt, raw_now,
-                hsl_now, wb_now, effects_now,
+                hsl_now, wb_now, effects_now, extra_now,
             )
         )
         self._history_index = len(self._history) - 1
@@ -1020,6 +838,16 @@ class MainWindow(QMainWindow):
             self._preset_choice.setCurrentIndex(0)
             self._preset_choice.blockSignals(False)
             self._delete_preset_button.setEnabled(False)
+        self._trim_history()
+
+    def _trim_history(self, limit=MAX_HISTORY_STEPS):
+        """把历史控制在 limit 步以内，淘汰最早步骤的图像/蒙版引用以释放内存。"""
+        self._history, self._history_index, trimmed = trim_history(
+            self._history, self._history_index, limit
+        )
+        if trimmed:
+            self._update_history_actions()
+            self._refresh_history_list()
 
     @staticmethod
     def _masks_equal(a, b):
@@ -1045,6 +873,7 @@ class MainWindow(QMainWindow):
         self._restore_hsl(getattr(step, "hsl", None))
         self._restore_wb_gains(getattr(step, "wb", None))
         self._restore_effects(getattr(step, "effects", None))
+        self._restore_extra(getattr(step, "extra", None))
         self._restore_filter(getattr(step, "filter", None))
         # RAW 参数只恢复控件数值；图像本身由 image_ref 切回对应解码版本，无需重解码
         raw = getattr(step, "raw", None)
@@ -1371,7 +1200,7 @@ class MainWindow(QMainWindow):
             self._ai_segmenter = module.Segmenter(model_type="vit_b")
         except ImportError as e:
             raise RuntimeError(
-                "AI 选区缺少依赖。请在项目目录执行：\n"
+                "AI 选区缺少依赖。请双击项目根目录的「一键启用 AI.bat」自动安装，或在项目目录执行：\n"
                 "uv pip install --python .venv/Scripts/python.exe -r ai/requirements.txt\n"
                 f"原始错误：{e}"
             )
@@ -1495,280 +1324,6 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"一键选人物失败：{e}")
         finally:
             self._ai_busy = False
-
-    # ---------- AI 消除 ----------
-
-    def _on_ai_inpaint(self):
-        """把当前蒙版区域交给 LaMa 修复；后台线程推理，完成后替换底图并入历史。"""
-        if self._original_full is None or self._inpaint_worker is not None:
-            return
-        mask = self._full_mask_for(self._original_full)
-        if mask is None or not np.any(mask > 0.5):
-            QMessageBox.information(
-                self, "AI 消除", "请先用 AI 选区或画笔圈出要擦掉的区域。"
-            )
-            return
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            mod = importlib.import_module("ai.inpaint_engine")
-            if not mod.Inpainter().available():
-                QMessageBox.information(
-                    self, "AI 消除",
-                    "缺少模型或推理依赖。请在源码版执行：\n"
-                    "uv pip install --python .venv/Scripts/python.exe onnxruntime\n"
-                    "并把 lama_fp32.onnx（约 208MB）放到 ai/models/ 目录。",
-                )
-                return
-        except Exception as e:
-            QMessageBox.warning(self, "AI 消除不可用", str(e))
-            return
-
-        self._inpaint_source_id = id(self._original_full)
-        worker = InpaintWorker(self._original_full.copy(), mask.copy(), self)
-        worker.finishedWithImage.connect(self._on_ai_inpaint_finished)
-        worker.failed.connect(self._on_ai_inpaint_failed)
-        self._inpaint_worker = worker
-        self._inpaint_button.setEnabled(False)
-        self.statusBar().showMessage("AI 正在消除选中区域（首次加载模型会慢一些）...")
-        worker.start()
-
-    def _on_ai_inpaint_finished(self, image, elapsed):
-        worker = self._inpaint_worker
-        self._inpaint_worker = None
-        if worker is not None:
-            worker.deleteLater()
-
-        # 推理期间用户可能换图/裁剪/撤销，过期结果不能覆盖新图
-        if id(self._original_full) != self._inpaint_source_id:
-            self._inpaint_button.setEnabled(self._inpaint_available)
-            self.statusBar().showMessage("图片已变化，本次 AI 消除结果已丢弃。")
-            return
-
-        self._original_full = image
-        self._original = make_preview(image)
-        self._original_fast = make_preview(image, max_edge=700)
-        self._canvas.set_mask(None)
-        self._ai_points = []
-        self._ai_image_id = None
-        self._render()
-        self._snapshot(f"AI 消除 · {elapsed:.1f} 秒", force=True)
-        self._inpaint_button.setEnabled(self._inpaint_available)
-        self.statusBar().showMessage(
-            f"AI 消除完成，耗时 {elapsed:.1f} 秒（可 Ctrl+Z 撤销）"
-        )
-
-    def _on_ai_inpaint_failed(self, message):
-        worker = self._inpaint_worker
-        self._inpaint_worker = None
-        if worker is not None:
-            worker.deleteLater()
-        self._inpaint_button.setEnabled(self._inpaint_available)
-        QMessageBox.warning(self, "AI 消除失败", message)
-        self.statusBar().showMessage(f"AI 消除失败：{message}")
-
-    # ---------- AI 超分 ----------
-
-    def _update_upscale_controls(self):
-        """模型/图片/线程状态任一不满足时禁用按钮，AI 模块保持可选。"""
-        button = getattr(self, "_upscale_button", None)
-        if button is not None:
-            button.setEnabled(
-                self._upscale_available
-                and self._original_full is not None
-                and self._upscale_worker is None
-                and self._outpaint_worker is None
-            )
-        status = getattr(self, "_upscale_status", None)
-        if status is None:
-            return
-        if self._upscale_available:
-            status.setText("模型已就绪：realesrgan_x4plus.onnx（本机推理，不联网）。")
-        else:
-            status.setText(
-                "尚未启用：请安装 onnxruntime，并把 realesrgan_x4plus.onnx"
-                "（约 64MB）放到 ai/models/ 目录。"
-            )
-
-    def _on_ai_upscale(self):
-        if (not self._upscale_available or self._original_full is None
-                or self._upscale_worker is not None):
-            return
-        scale = int(self._upscale_choice.currentData() or 4)
-        path, _ = QFileDialog.getSaveFileName(
-            self, "AI 超分导出", "", "PNG 图片 (*.png);;JPEG 图片 (*.jpg)"
-        )
-        if not path:
-            return
-        try:
-            # 超分针对的是已经调好色的全分辨率图，不是原始底图
-            full = self._apply_adjustments(
-                self._original_full, self._full_mask_for(self._original_full)
-            )
-        except Exception as e:
-            QMessageBox.warning(self, "AI 超分失败", f"生成待超分图像时出错：\n{e}")
-            return
-
-        worker = UpscaleWorker(full.copy(), scale, path, 95, self)
-        worker.progressChanged.connect(self._on_upscale_progress)
-        worker.finishedWithFile.connect(self._on_ai_upscale_finished)
-        worker.failed.connect(self._on_ai_upscale_failed)
-        self._upscale_worker = worker
-        self._update_upscale_controls()
-        self._update_outpaint_controls()
-        self.statusBar().showMessage("AI 超分中（首次加载模型会慢一些）...")
-        worker.start()
-
-    def _on_upscale_progress(self, done, total):
-        self.statusBar().showMessage(f"AI 超分中：{done}/{total} 块...")
-
-    def _on_ai_upscale_finished(self, path, elapsed):
-        worker = self._upscale_worker
-        self._upscale_worker = None
-        if worker is not None:
-            worker.deleteLater()
-        self._update_upscale_controls()
-        self._update_outpaint_controls()
-        self._snapshot(f"AI 超分导出 {os.path.basename(path)}", force=True)
-        self.statusBar().showMessage(f"已导出超分图：{path}（耗时 {elapsed:.1f} 秒）")
-
-    def _on_ai_upscale_failed(self, message):
-        worker = self._upscale_worker
-        self._upscale_worker = None
-        if worker is not None:
-            worker.deleteLater()
-        self._update_upscale_controls()
-        self._update_outpaint_controls()
-        QMessageBox.warning(self, "AI 超分失败", message)
-        self.statusBar().showMessage(f"AI 超分失败：{message}")
-
-    # ---------- AI 扩图 ----------
-
-    def _update_outpaint_controls(self):
-        """模型/图片/线程状态任一不满足时禁用按钮，AI 模块保持可选。"""
-        button = getattr(self, "_outpaint_button", None)
-        if button is not None:
-            button.setEnabled(
-                self._outpaint_available
-                and self._original_full is not None
-                and self._outpaint_worker is None
-                and self._upscale_worker is None
-            )
-        status = getattr(self, "_outpaint_status", None)
-        if status is None:
-            return
-        if self._outpaint_available:
-            status.setText(
-                "模型已就绪：与 AI 消除共用 lama_fp32.onnx（本机推理，不联网）。"
-            )
-        else:
-            status.setText(
-                "尚未启用：请安装 onnxruntime，并把 lama_fp32.onnx"
-                "（约 208MB）放到 ai/models/ 目录。"
-            )
-
-    def _on_ai_outpaint(self):
-        if (not self._outpaint_available or self._original_full is None
-                or self._outpaint_worker is not None
-                or self._upscale_worker is not None):
-            return
-        try:
-            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            import importlib
-            mod = importlib.import_module("ai.outpaint_engine")
-            if not mod.Outpainter().available():
-                self._update_outpaint_controls()
-                QMessageBox.information(
-                    self, "AI 扩图",
-                    "缺少模型或推理依赖。请在源码版执行：\n"
-                    "uv pip install --python .venv/Scripts/python.exe onnxruntime\n"
-                    "并把 lama_fp32.onnx（约 208MB）放到 ai/models/ 目录。",
-                )
-                return
-        except Exception as e:
-            QMessageBox.warning(self, "AI 扩图不可用", str(e))
-            return
-
-        ratio = float(self._outpaint_choice.currentData() or 0.2)
-        try:
-            pad_x, pad_y = mod.expand_padding(
-                self._original_full.width, self._original_full.height, ratio
-            )
-        except Exception as e:
-            QMessageBox.warning(self, "AI 扩图失败", str(e))
-            return
-
-        full_mask = self._full_mask_for(self._original_full)
-        self._outpaint_source_id = id(self._original_full)
-        self._outpaint_pad = (pad_x, pad_y)
-        self._outpaint_ratio = ratio
-        self._outpaint_mask_full = (
-            None if full_mask is None else mod.pad_mask(full_mask, pad_x, pad_y)
-        )
-
-        worker = OutpaintWorker(self._original_full.copy(), ratio, self)
-        worker.finishedWithImage.connect(self._on_ai_outpaint_finished)
-        worker.failed.connect(self._on_ai_outpaint_failed)
-        self._outpaint_worker = worker
-        self._update_outpaint_controls()
-        self._update_upscale_controls()
-        self.statusBar().showMessage("AI 扩图中（首次加载模型会慢一些）...")
-        worker.start()
-
-    def _on_ai_outpaint_finished(self, image, elapsed):
-        worker = self._outpaint_worker
-        self._outpaint_worker = None
-        if worker is not None:
-            worker.deleteLater()
-
-        stored_mask = self._outpaint_mask_full
-        self._outpaint_mask_full = None
-        if id(self._original_full) != self._outpaint_source_id:
-            self._update_outpaint_controls()
-            self._update_upscale_controls()
-            self.statusBar().showMessage("图片已变化，本次 AI 扩图结果已丢弃。")
-            return
-
-        self._original_full = image
-        self._original = make_preview(image)
-        self._original_fast = make_preview(image, max_edge=700)
-        self._ai_points = []
-        self._ai_image_id = None
-        if stored_mask is not None:
-            from PIL import Image as PILImage
-            mask_img = PILImage.fromarray(
-                (np.clip(stored_mask, 0.0, 1.0) * 255).astype(np.uint8), "L"
-            ).resize(self._original.size, PILImage.BILINEAR)
-            self._canvas.set_mask(
-                np.asarray(mask_img).astype(np.float32) / 255.0
-            )
-        else:
-            self._canvas.set_mask(None)
-
-        self._render()
-        percent = int(round(self._outpaint_ratio * 100))
-        self._snapshot(f"AI 扩图 +{percent}% · {elapsed:.1f} 秒", force=True)
-        self._update_outpaint_controls()
-        self._update_upscale_controls()
-        self.statusBar().showMessage(
-            f"AI 扩图完成：{image.width} × {image.height}，耗时 {elapsed:.1f} 秒"
-            "（可 Ctrl+Z 撤销）"
-        )
-
-    def _on_ai_outpaint_failed(self, message):
-        worker = self._outpaint_worker
-        self._outpaint_worker = None
-        self._outpaint_mask_full = None
-        if worker is not None:
-            worker.deleteLater()
-        self._update_outpaint_controls()
-        self._update_upscale_controls()
-        QMessageBox.warning(self, "AI 扩图失败", message)
-        self.statusBar().showMessage(f"AI 扩图失败：{message}")
 
     # ---------- 滤镜 ----------
 
@@ -2125,7 +1680,7 @@ class MainWindow(QMainWindow):
             name, state[:5], state[5:], self._current_local(),
             self._current_filter(), self._current_raw_params(),
             hsl=self._current_hsl(), wb_gains=self._wb_gains,
-            effects=self._current_effects(),
+            effects=self._current_effects(), extra=self._current_extra(),
         )
         try:
             path = save_preset(payload, self._user_presets_dir)
@@ -2183,6 +1738,7 @@ class MainWindow(QMainWindow):
         self._restore_hsl(preset["hsl"])
         self._restore_wb_gains(preset["wb_gains"])
         self._restore_effects(preset["effects"])
+        self._restore_extra(preset.get("extra"))
         self._restore_filter(preset["filter"])
 
         raw = preset["raw"]
@@ -2569,8 +2125,7 @@ class MainWindow(QMainWindow):
         self._update_history_actions()
         self._refresh_history_list()
         self._render()
-        self._update_upscale_controls()
-        self._update_outpaint_controls()
+        self._refresh_ai_controls()
         fw, fh = self._original_full.size
         pw, ph = self._original.size
         self.setWindowTitle(f"AuroraMate - {path.split('/')[-1]}")
@@ -2592,7 +2147,7 @@ class MainWindow(QMainWindow):
 
         # JPEG 质量：只对 JPEG 有意义
         quality_row = QHBoxLayout()
-        quality_slider = QSlider(Qt.Horizontal)
+        quality_slider = AdjustSlider(Qt.Horizontal)
         quality_slider.setRange(50, 95)
         quality_slider.setValue(90)
         quality_label = QLabel("90")
@@ -2693,6 +2248,7 @@ class MainWindow(QMainWindow):
         self._restore_hsl(ZERO_HSL)
         self._restore_wb_gains(None)
         self._restore_effects(DEFAULT_EFFECTS)
+        self._restore_extra(DEFAULT_EXTRA)
         self._restore_filter(None)
 
     def _reset(self):
@@ -2830,6 +2386,7 @@ class MainWindow(QMainWindow):
         else:
             result = base
 
+        result = self._apply_extra_before(result)
         result = adjust_brightness(result, self._sliders["brightness"].value())
         result = adjust_contrast(result, self._sliders["contrast"].value())
         result = adjust_saturation(result, self._sliders["saturation"].value())
@@ -2842,6 +2399,8 @@ class MainWindow(QMainWindow):
         hsl = self._current_hsl()
         if any(hsl):
             result = adjust_hsl(result, hsl)
+
+        result = self._apply_extra_after(result)
 
         # 滤镜：在全局调整之后、局部蒙版之前套用
         lut = self._get_lut(self._filter_name)
@@ -2890,6 +2449,7 @@ class MainWindow(QMainWindow):
             mask = np.asarray(mask_img).astype(np.float32) / 255.0
 
         self._current = self._apply_adjustments(base, mask)
+        self._sync_curve_histogram()
         # 换图/裁剪/RAW 重解码后，对比滑杆左侧的原图也要跟着换
         if self._split_button.isChecked() and self._split_compare_ref is not self._original:
             self._canvas.set_compare_image(self._original)

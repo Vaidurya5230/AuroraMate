@@ -8,7 +8,13 @@ import warnings
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 warnings.simplefilter("ignore", DeprecationWarning)
 
-from PySide6.QtWidgets import QApplication, QGroupBox, QSlider  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,
+    QGroupBox,
+    QSlider,
+    QSplitter,
+    QWidget,
+)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -55,6 +61,50 @@ class MenuLayoutTest(unittest.TestCase):
         self.assertEqual(window._hsl_values[1], 35)
         self.assertEqual(window._hsl_labels["s"].text(), "35")
         window._hsl_sliders["s"].setValue(0)
+
+    def test_clarity_and_dehaze_follow_sharpness_in_basic_group(self):
+        window = self.window
+        group = window._basic_group
+        # 按滑杆在布局中的出现顺序核对
+        sliders = []
+        for i in range(group.layout().count()):
+            item = group.layout().itemAt(i)
+            layout = item.layout() if hasattr(item, "layout") else None
+            if layout is None:
+                continue
+            for j in range(layout.count()):
+                w = layout.itemAt(j).widget()
+                if isinstance(w, QSlider):
+                    sliders.append(w)
+        sharpness = window._sliders["sharpness"]
+        self.assertIn(sharpness, sliders)
+        self.assertIn(window._clarity_slider, sliders)
+        self.assertIn(window._dehaze_slider, sliders)
+        idx = sliders.index(sharpness)
+        self.assertIs(sliders[idx + 1], window._clarity_slider)
+        self.assertIs(sliders[idx + 2], window._dehaze_slider)
+
+    def test_right_panel_width_is_resizable_within_bounds(self):
+        window = self.window
+        window.resize(1280, 800)
+        window.show()
+        QApplication.processEvents()
+        splitter = window._main_splitter
+        self.assertIsInstance(splitter, QSplitter)
+        right = splitter.widget(1)
+        self.assertIsInstance(right, QWidget)
+        self.assertEqual(right.minimumWidth(), 260)
+        self.assertEqual(right.maximumWidth(), 560)
+        # 尝试拉宽/拉窄，实际宽度应落在上下限内且确实发生变化
+        splitter.moveSplitter(splitter.width() - 200, 1)
+        narrow = right.width()
+        self.assertLessEqual(narrow, 560)
+        self.assertGreaterEqual(narrow, 260)
+        splitter.moveSplitter(splitter.width() - 500, 1)
+        wide = right.width()
+        self.assertLessEqual(wide, 560)
+        self.assertGreaterEqual(wide, 260)
+        self.assertGreater(wide, narrow)
 
 
 if __name__ == "__main__":

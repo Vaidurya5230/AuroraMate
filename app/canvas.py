@@ -14,6 +14,8 @@ from PySide6.QtWidgets import QLabel, QSizePolicy
 from engine.image_io import to_bytes
 from engine.mask import linear_gradient_mask, paint_on_mask, radial_gradient_mask
 
+from .navigator import NavigatorWidget
+
 
 class PhotoCanvas(QLabel):
     maskChanged = Signal()
@@ -87,18 +89,71 @@ class PhotoCanvas(QLabel):
         self._pan_dragging = False
         self._pan_start = None
 
+        # 导航器小窗（浮在右下角，跟随缩放/平移更新视野框）
+        self._navigator = NavigatorWidget(self)
+        self._navigator.navigateRequested.connect(self._on_navigator_navigate)
+        self._navigator.raise_()
+
+    # ---------- 导航器 ----------
+
+    def navigator(self):
+        return self._navigator
+
+    def set_navigator_visible(self, visible):
+        self._navigator.setVisible(bool(visible))
+        if visible:
+            self._navigator.raise_()
+            self._update_navigator()
+
+    def _reposition_navigator(self):
+        margin = 12
+        x = max(0, self.width() - self._navigator.width() - margin)
+        y = max(0, self.height() - self._navigator.height() - margin)
+        self._navigator.move(x, y)
+
+    def _update_navigator(self):
+        if self._display_rect is None or self._pixmap is None:
+            return
+        dx, dy, dw, dh = self._display_rect
+        if dw < 1 or dh < 1:
+            return
+        # 控件可见区域与显示图的交集，换成图片归一化坐标
+        vx0, vy0 = max(0, -dx), max(0, -dy)
+        vx1, vy1 = min(self.width() - dx, dw), min(self.height() - dy, dh)
+        if vx1 <= vx0 or vy1 <= vy0:
+            self._navigator.set_viewport((0, 0, 1, 1))
+            return
+        self._navigator.set_viewport((
+            vx0 / dw, vy0 / dh, vx1 / dw, vy1 / dh
+        ))
+
+    def _on_navigator_navigate(self, nx, ny):
+        """把导航器点中的位置移到画布中央（仅在放大时有效）。"""
+        if self._display_rect is None or self._zoom <= 1.001:
+            return
+        _dx, _dy, dw, dh = self._display_rect
+        self._offset = (
+            self.width() / 2.0 - nx * dw,
+            self.height() / 2.0 - ny * dh,
+        )
+        self._clamp_offset()
+        self._refresh_display()
+
     # ---------- 显示 ----------
 
     def set_image(self, image):
         if image is None:
             self._pixmap = None
             self._image_size = None
+            self._display_rect = None
+            self._navigator.set_image(None)
             self.clear()
             return
         self._image_size = image.size
         w, h = image.size
         qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
         self._pixmap = QPixmap.fromImage(qimage)
+        self._navigator.set_image(image)
         # 换图后回到适应窗口，避免上一张图的放大倍数/平移位置残留
         self._zoom = 1.0
         self._offset = (0.0, 0.0)
@@ -404,6 +459,7 @@ class PhotoCanvas(QLabel):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._reposition_navigator()
         self._rescale()
         self._refresh_display()
 
@@ -476,6 +532,7 @@ class PhotoCanvas(QLabel):
 
         painter.end()
         self.setPixmap(base)
+        self._update_navigator()
 
     # ---------- 坐标换算 ----------
 

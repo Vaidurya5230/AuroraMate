@@ -39,6 +39,14 @@ class Upscaler:
         self._session = None
         self._input_name = None
         self._using_gpu = False
+        self._force_cpu = False
+
+    def set_force_cpu(self, enabled: bool = True):
+        """释放当前会话并强制之后只用 CPU（GPU 推理失败时降级用）。"""
+        self._force_cpu = bool(enabled)
+        self._session = None
+        self._input_name = None
+        self._using_gpu = False
 
     def available(self) -> bool:
         """模型文件和 onnxruntime 是否齐全，供界面判断是否禁用按钮。"""
@@ -67,11 +75,12 @@ class Upscaler:
         # 先 import torch，让 CUDA/cuBLAS 的动态库进入搜索路径；
         # 不这样做时 ORT 会报 cublasLt64_13.dll 缺失并退回 CPU。
         cuda_ok = False
-        try:
-            import torch
-            cuda_ok = bool(torch.cuda.is_available())
-        except Exception:
-            pass
+        if not self._force_cpu:
+            try:
+                import torch
+                cuda_ok = bool(torch.cuda.is_available())
+            except Exception:
+                pass
 
         providers = ["CPUExecutionProvider"]
         if cuda_ok and "CUDAExecutionProvider" in ort.get_available_providers():

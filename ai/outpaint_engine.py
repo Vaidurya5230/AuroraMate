@@ -61,6 +61,10 @@ class Outpainter:
         """依赖和模型文件是否齐全，供界面给出友好提示。"""
         return self._inpainter.available()
 
+    def set_force_cpu(self, enabled: bool = True):
+        """GPU 推理失败时把底层 LaMa 消除器切换到 CPU。"""
+        self._inpainter.set_force_cpu(enabled)
+
     def outpaint(self, image: Image.Image,
                  ratio: float = DEFAULT_RATIO) -> Image.Image:
         """四周各扩展 ratio 比例，返回更大的新图；原图不变。"""

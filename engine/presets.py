@@ -11,6 +11,7 @@
 - local:  局部五项（与全局同顺序）
 - filter: (LUT 名字, 强度) 或 None
 - effects: 暗角强度/范围/柔和度 + 颗粒强度/大小/色彩程度，共 6 个整数
+- extra:  曲线/色阶/清晰度/去雾/自动色调参数字典（见 engine.extra）
 - raw:    RAW 解码参数字典或 None
 
 刻意不存蒙版：蒙版和具体照片绑定，套到别的图上没有意义。
@@ -20,6 +21,8 @@ import json
 import os
 import re
 from pathlib import Path
+
+from .extra import normalize_extra
 
 FORMAT = "auroramate-preset"
 VERSION = 1
@@ -148,12 +151,13 @@ def normalize_payload(data: dict) -> dict:
         "local": _as_int_list(data.get("local"), 5, ADJUST_LIMITS),
         "filter": _normalize_filter(data.get("filter")),
         "effects": _normalize_effects(data.get("effects")),
+        "extra": normalize_extra(data.get("extra")),
         "raw": _normalize_raw(data.get("raw")),
     }
 
 
 def make_preset(name, adjust, tones, local, filter_value=None, raw=None,
-                hsl=None, wb_gains=None, effects=None) -> dict:
+                hsl=None, wb_gains=None, effects=None, extra=None) -> dict:
     """构造一份配方。raw 传 RawParams 实例或字典都行。"""
     raw_dict = None
     if raw is not None:
@@ -175,6 +179,7 @@ def make_preset(name, adjust, tones, local, filter_value=None, raw=None,
         "local": local,
         "filter": filter_value,
         "effects": effects,
+        "extra": extra,
         "raw": raw_dict,
     })
 

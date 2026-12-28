@@ -1,7 +1,7 @@
 {
   "app_name": "AuroraMate",
   "tagline": "让每一道光，都恰到好处",
-  "version_text": "v 0.4  ·  正在启动...",
+  "version_text": "v 0.5  ·  正在启动...",
   "accent_color": [150, 225, 210],
   "splash_duration_ms": 800,
   "use_custom_image": false,
