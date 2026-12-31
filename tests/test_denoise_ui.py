@@ -30,6 +30,16 @@ def sample():
     return img
 
 
+class FakeAvailableDenoiser:
+    """测试用降噪器：不加载任何模型，只声称可用。"""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def available(self):
+        return True
+
+
 class DenoiseUiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -44,6 +54,9 @@ class DenoiseUiTests(unittest.TestCase):
         self.w._canvas.set_image(self.w._original)
         self.w._history[0].image_ref = self.w._current_image_ref()
         self.w._render()
+        # CI 环境没有 onnxruntime/模型文件：假造降噪器可用，避免用例依赖本机 AI 环境
+        with patch("ai.denoise_engine.Denoiser", FakeAvailableDenoiser):
+            self.w._refresh_ai_availability()
         self.w._refresh_ai_controls()
 
     def tearDown(self):
@@ -73,7 +86,8 @@ class DenoiseUiTests(unittest.TestCase):
             def run(self):
                 pass
 
-        with patch("app.ai_panel.DenoiseWorker", FakeWorker):
+        with patch("app.ai_panel.DenoiseWorker", FakeWorker), \
+                patch("ai.denoise_engine.Denoiser", FakeAvailableDenoiser):
             self.w._on_ai_denoise()
         self.assertEqual(FakeWorker.captured, [50])
         self.assertEqual(self.w._denoise_strength.value(), 50)
@@ -83,7 +97,8 @@ class DenoiseUiTests(unittest.TestCase):
         # 用户手动改过强度后，按手动值执行
         self.w._denoise_worker = None  # 模拟上一次任务已结束
         self.w._denoise_strength.setValue(25)
-        with patch("app.ai_panel.DenoiseWorker", FakeWorker):
+        with patch("app.ai_panel.DenoiseWorker", FakeWorker), \
+                patch("ai.denoise_engine.Denoiser", FakeAvailableDenoiser):
             self.w._on_ai_denoise()
         self.assertEqual(FakeWorker.captured, [50, 25])
         self.assertEqual(self.w._denoise_strength.value(), 25)
