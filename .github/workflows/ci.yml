@@ -16,6 +16,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:/n          # 仓库为 SHA-256 对象格式，按 SHA 拉取会报 couldn't find remote ref，改按分支引用拉取
+          ref: ${{ github.ref }}
 
       - uses: actions/setup-python@v5
         with:
@@ -39,6 +41,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:/n          # 仓库为 SHA-256 对象格式，按 SHA 拉取会报 couldn't find remote ref，改按分支引用拉取
+          ref: ${{ github.ref }}
 
       - uses: actions/setup-python@v5
         with:
