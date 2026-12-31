@@ -16,6 +16,9 @@ env:
   GIT_CONFIG_COUNT: "1"
   GIT_CONFIG_KEY_0: init.defaultObjectFormat
   GIT_CONFIG_VALUE_0: sha256
+  # Windows runner 控制台默认 cp1252，中文输出会 UnicodeEncodeError
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
 
 jobs:
   test:
