@@ -10,6 +10,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 仓库为 SHA-256 对象格式：让 checkout 里的 git init 也按 sha256 初始化，
+# 否则会报 fatal: mismatched algorithms: client sha1; server sha256
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: init.defaultObjectFormat
+  GIT_CONFIG_VALUE_0: sha256
+
 jobs:
   test:
     name: 单元测试与版本检查（Windows）
