@@ -37,11 +37,13 @@ def estimate_auto_tone(image: Image.Image) -> list:
     ratio = max(0.35, min(2.2, mid / max(20.0, mean)))
     gamma_ui = int(np.clip(round(100 * (ratio ** 0.55)), 50, 180))
 
-    # 灰世界：取亮度较高的 30% 像素算 RGB 均值，避免暗部噪点带偏
+    # 灰世界：取亮度较高的 30% 像素算 RGB 均值，避免暗部噪点带偏。
+    # 增益以绿通道为基准做「反比」校正：偏红的通道压回去，偏弱的通道提上来
+    # （与 engine.white_balance 的方向一致，否则偏色会越调越重）。
     bright = sample[luma >= np.percentile(luma, 70)]
     means = np.mean(bright, axis=0)
     ref = max(1.0, float(means[1]))
-    gains = np.clip(means / ref, 0.7, 1.4)
+    gains = np.clip(ref / np.maximum(means, 1.0), 0.7, 1.4)
     gains = np.round(gains, 4).tolist()
 
     return normalize_auto_tone([black, white, gamma_ui] + gains)

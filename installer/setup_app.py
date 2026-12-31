@@ -23,8 +23,27 @@ from PySide6.QtWidgets import (
     QMessageBox, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
+def _read_app_version():
+    """从仓库根目录 VERSION 读取版本号（打包后在 exe 同目录/上级找）。"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    candidates = [
+        os.path.join(here, "..", "VERSION"),
+        os.path.join(getattr(sys, "_MEIPASS", here), "VERSION"),
+        os.path.join(here, "VERSION"),
+    ]
+    for path in candidates:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                value = f.read().strip().splitlines()[0].strip()
+            if value:
+                return value
+        except (OSError, IndexError):
+            continue
+    return "0.0"
+
+
 APP_NAME = "AuroraMate"
-APP_VERSION = "0.5"
+APP_VERSION = _read_app_version()
 EXE_NAME = "AuroraMate.exe"
 MAGIC = b"AMST"
 

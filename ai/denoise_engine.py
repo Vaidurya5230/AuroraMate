@@ -14,8 +14,9 @@ import threading
 import numpy as np
 from PIL import Image
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_MODEL_PATH = os.path.join(ROOT, "ai", "models", "scunet_color_real_psnr.onnx")
+from .env_paths import activate_runtime, models_dir
+
+DEFAULT_MODEL_PATH = os.path.join(models_dir(), "scunet_color_real_psnr.onnx")
 
 INPUT_TILE = 256
 TILE_OVERLAP = 32
@@ -40,6 +41,7 @@ class Denoiser:
     def available(self) -> bool:
         if not os.path.exists(self.model_path):
             return False
+        activate_runtime()
         try:
             import onnxruntime  # noqa: F401
             return True
@@ -49,6 +51,7 @@ class Denoiser:
     def _get_session(self):
         if self._session is not None:
             return self._session
+        activate_runtime()
         import onnxruntime as ort
 
         if not os.path.exists(self.model_path):
@@ -164,9 +167,16 @@ class Denoiser:
 _DENOISER = None
 
 
+def get_denoiser(model_path: str | None = None) -> "Denoiser":
+    """返回共享的降噪器实例，复用已加载的 onnxruntime 会话。"""
+    global _DENOISER
+    if model_path is not None and os.path.abspath(model_path) != os.path.abspath(DEFAULT_MODEL_PATH):
+        return Denoiser(model_path)
+    if _DENOISER is None:
+        _DENOISER = Denoiser(DEFAULT_MODEL_PATH)
+    return _DENOISER
+
+
 def denoise(image: Image.Image, strength: int = 100, progress=None) -> Image.Image:
     """模块级便捷入口，复用同一个会话避免重复加载模型。"""
-    global _DENOISER
-    if _DENOISER is None:
-        _DENOISER = Denoiser()
-    return _DENOISER.denoise(image, strength, progress=progress)
+    return get_denoiser().denoise(image, strength, progress=progress)

@@ -9,7 +9,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from engine.grain import apply_grain, apply_grain_to_image
+from engine.grain import apply_grain, apply_grain_to_image, grain_cell
 from PIL import Image
 
 
@@ -61,6 +61,16 @@ class GrainTest(unittest.TestCase):
         dr = out[..., 0] - self.img[..., 0]
         dg = out[..., 1] - self.img[..., 1]
         self.assertFalse(np.array_equal(dr, dg))
+
+    def test_size_increases_coarseness_and_tile_period(self):
+        self.assertLess(grain_cell(1), grain_cell(4))
+        self.assertGreaterEqual(grain_cell(4), 1000, "大颗粒平铺周期应足够大")
+        self.assertGreaterEqual(grain_cell(1), 512, "最小颗粒的平铺周期也应足够大")
+        fine = apply_grain(self.img, 90, size=1)[..., 0]
+        coarse = apply_grain(self.img, 90, size=4)[..., 0]
+        fine_jump = float(np.abs(np.diff(fine, axis=1)).mean())
+        coarse_jump = float(np.abs(np.diff(coarse, axis=1)).mean())
+        self.assertLess(coarse_jump, fine_jump, "size 越大颗粒应越粗（相邻变化更小）")
 
     def test_pil_version_returns_new_image(self):
         image = Image.new("RGB", (30, 40), (128, 128, 128))

@@ -31,7 +31,7 @@ class PresetRoundTripTest(unittest.TestCase):
         p = make_preset(
             "暖调人像",
             [30, -20, 15, 25, 10],
-            [10, 0, -15],
+            [10, -5, 0, 8, -12],
             [0, 20, 5, 0, -10],
             filter_value=["Portra400", 35],
             raw={"white_balance": "cloudy", "exposure": 0.7,
@@ -78,7 +78,7 @@ class NormalizeTest(unittest.TestCase):
     def test_missing_fields_use_defaults(self):
         p = normalize_payload({"name": "简版配方"})
         self.assertEqual(p["adjust"], [0] * 5)
-        self.assertEqual(p["tones"], [0] * 3)
+        self.assertEqual(p["tones"], [0] * 5)
         self.assertEqual(p["hsl"], [0] * 24)
         self.assertIsNone(p["wb_gains"])
         self.assertEqual(p["local"], [0] * 5)
@@ -89,13 +89,16 @@ class NormalizeTest(unittest.TestCase):
     def test_out_of_range_values_clamped(self):
         p = normalize_payload({
             "adjust": [999, -999, "bad", 42, None],
-            "tones": [500, 0, -500],
+            "tones": [500, 0, -500, 20, -20],
             "hsl": [999, -999] + [0] * 22,
             "wb_gains": [0.1, 0.5, 9],
             "local": [1000, 0, 0, 0, 0],
         })
         self.assertEqual(p["adjust"], [255, -100, 0, 42, 0])
-        self.assertEqual(p["tones"], [100, 0, -100])
+        self.assertEqual(p["tones"], [100, 0, -100, 20, -20])
+        # 旧版 3 段影调（阴影/中间调/高光）自动迁移到五段中间三项
+        legacy = normalize_payload({"tones": [12, -8, 25]})
+        self.assertEqual(legacy["tones"], [0, 12, -8, 25, 0])
         self.assertEqual(p["hsl"][:2], [100, -100])
         self.assertEqual(p["wb_gains"], [0.5, 1.0, 2.0])
         self.assertEqual(p["local"], [255, 0, 0, 0, 0])

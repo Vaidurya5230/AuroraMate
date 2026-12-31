@@ -12,6 +12,8 @@ from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QApplication, QSplashScreen
 
 from app.main_window import MainWindow
+from app.app_log import setup_logging
+from app.version import app_version
 
 
 def resource_path(relative):
@@ -43,7 +45,23 @@ def load_splash_duration():
         return 800
 
 
+def smoke_exit_ms():
+    """AURORAMATE_SMOKE_TEST 不为空时返回自动退出毫秒数，否则 None。"""
+    raw = os.environ.get("AURORAMATE_SMOKE_TEST", "").strip()
+    if not raw:
+        return None
+    try:
+        return max(100, int(raw))
+    except ValueError:
+        return 1500
+
+
 def main():
+    log_path = setup_logging()
+    import logging
+    logging.getLogger("auroramate").info(
+        "AuroraMate v%s 启动（日志：%s）", app_version(), log_path
+    )
     app = QApplication(sys.argv)
 
     # 启动画面
@@ -69,6 +87,11 @@ def main():
 
     # 让启动画面停留片刻，再显示主窗口（时长可在 brand.json 里改）
     QTimer.singleShot(load_splash_duration(), finish_startup)
+
+    # 打包产物冒烟测试：设置 AURORAMATE_SMOKE_TEST=毫秒 后自动退出（CI 用）
+    smoke_ms = smoke_exit_ms()
+    if smoke_ms:
+        QTimer.singleShot(max(smoke_ms, load_splash_duration()) + 200, app.quit)
 
     sys.exit(app.exec())
 

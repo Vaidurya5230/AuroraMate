@@ -20,6 +20,7 @@ from engine.mask import (
     apply_mask,
     linear_gradient_mask,
     paint_on_mask,
+    polygon_mask,
     radial_gradient_mask,
 )
 
@@ -71,10 +72,48 @@ class PaintMaskTest(unittest.TestCase):
         self.assertAlmostEqual(m[10, 10], 0.0, places=5)
         self.assertAlmostEqual(m[0, 0], 1.0, places=5, msg="笔刷外应保持不变")
 
+    def test_hardness_controls_transition_width(self):
+        soft = np.zeros((41, 41), dtype=np.float32)
+        hard = np.zeros((41, 41), dtype=np.float32)
+        paint_on_mask(soft, 20, 20, 10, hardness=0.0)
+        paint_on_mask(hard, 20, 20, 10, hardness=0.9)
+        # 中心都应为满值
+        self.assertAlmostEqual(float(soft[20, 20]), 1.0, places=3)
+        self.assertAlmostEqual(float(hard[20, 20]), 1.0, places=3)
+        # 距中心 8px（0.8 半径）处，高硬度仍接近满值，低硬度已明显衰减
+        self.assertGreater(float(hard[20, 28]), 0.95)
+        self.assertLess(float(soft[20, 28]), 0.3)
+        # 半径外都应衰减到 0（边缘 dist >= 1）
+        self.assertEqual(float(soft[20, 30]), 0.0)
+        self.assertEqual(float(hard[20, 30]), 0.0)
+
     def test_paint_out_of_bounds_safe(self):
         m = np.zeros((10, 10), dtype=np.float32)
         paint_on_mask(m, -5, -5, 3)
         self.assertTrue(np.all(m >= 0) and np.all(m <= 1))
+
+
+class PolygonMaskTest(unittest.TestCase):
+    def test_polygon_fills_inside_and_leaves_outside(self):
+        pts = [(2, 2), (18, 2), (18, 18), (2, 18)]
+        m = polygon_mask((21, 21), pts)
+        self.assertAlmostEqual(float(m[10, 10]), 1.0, places=5)
+        self.assertAlmostEqual(float(m[0, 0]), 0.0, places=5)
+        self.assertAlmostEqual(float(m[20, 20]), 0.0, places=5)
+
+    def test_fewer_than_three_points_is_empty(self):
+        m = polygon_mask((10, 10), [(1, 1), (5, 5)])
+        self.assertTrue(np.all(m == 0))
+
+    def test_feather_softens_edges(self):
+        pts = [(2, 2), (18, 2), (18, 18), (2, 18)]
+        sharp = polygon_mask((21, 21), pts)
+        soft = polygon_mask((21, 21), pts, feather=1.5)
+        self.assertAlmostEqual(float(soft[10, 10]), 1.0, places=2)
+        self.assertGreater(float(soft[1, 10]), 0.0)
+        self.assertLess(float(soft[2, 10]), float(sharp[2, 10]))
+        self.assertGreater(float(soft[2, 10]), float(soft[1, 10]))
+        self.assertLess(float(soft[0, 10]), float(soft[1, 10]))
 
 
 class ApplyMaskTest(unittest.TestCase):

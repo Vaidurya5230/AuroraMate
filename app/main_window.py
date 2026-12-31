@@ -1,5 +1,6 @@
 """主窗口（app 层）：界面组装与交互逻辑。"""
 
+import logging
 import os
 import shutil
 import sys
@@ -17,12 +18,14 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
     QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QProgressDialog,
@@ -52,6 +55,7 @@ from engine.grain import apply_grain_to_image
 from engine.hsl import HSL_CHANNELS, adjust_hsl, normalize_hsl_values
 from engine.image_io import load_rgb, read_exif, save_image
 from engine.mask import apply_mask
+from engine.pipeline import apply_pipeline
 from engine.preview import make_preview, needs_preview
 from engine.vignette import apply_vignette_to_image
 from engine.white_balance import (
@@ -59,59 +63,84 @@ from engine.white_balance import (
 )
 
 from .ai_panel import AIPanelMixin
+from .export_mixin import ExportMixin
+from .lut_mixin import LutMixin
+from .mask_layers import MaskLayer, clone_layers, layers_equal
+from .preset_mixin import PresetMixin
+from .raw_mixin import RawMixin
+from .ui_constants import (
+    ADJUSTMENTS,
+    ADJUST_FUNCS,
+    DEFAULT_EFFECTS,
+    EFFECT_NAMES,
+    OPEN_EXTS,
+    OPEN_FILE_FILTER,
+    TONE_LABELS,
+    TOOLS,
+    ZERO_HSL,
+    ZERO_LOCAL,
+    ZERO_STATE,
+)
+from .app_log import log_dir
 from .extra_panel import ExtraPanelMixin
 from .ai_workers import InpaintWorker, OutpaintWorker, UpscaleWorker, ensure_ai_path as _ensure_ai_path
 from .adjust_slider import AdjustSlider, install_wheel_arm_guard
 from .canvas import PhotoCanvas
+from .export_worker import BatchExportWorker
 from .histogram_widget import HistogramWidget
 from .history import (
     ADJUST_UNITS,
+    MAX_HISTORY_BYTES,
     MAX_HISTORY_STEPS,
     HistoryStep,
     describe_change_delta,
     trim_history,
+    trim_history_by_memory,
 )
-
-ADJUSTMENTS = (
-    ("亮度", "brightness", -255, 255),
-    ("对比度", "contrast", -100, 100),
-    ("饱和度", "saturation", -100, 100),
-    ("色温", "temperature", -100, 100),
-    ("锐化", "sharpness", -100, 100),
+from .settings import (
+    add_recent_file,
+    clear_recent_files,
+    get_last_dir,
+    get_settings,
+    load_recent_files,
+    remove_recent_file,
+    set_last_dir,
 )
-TONE_LABELS = ("阴影", "中间调", "高光")
-ZERO_STATE = (0, 0, 0, 0, 0, 0, 0, 0)
-# HSL 八色 × (色相, 饱和度, 明亮度)，顺序与 engine.hsl.HSL_CHANNELS 一致
-ZERO_HSL = (0,) * (len(HSL_CHANNELS) * 3)
-# 局部调整与全局调整共用同一组参数/范围，称为局部亮度/局部对比度/……
-ZERO_LOCAL = (0, 0, 0, 0, 0)
-# 效果页六项：暗角(强度/范围/柔和度) + 颗粒(强度/大小/色彩程度)
-DEFAULT_EFFECTS = (0, 50, 50, 0, 2, 0)
-EFFECT_NAMES = ("暗角强度", "暗角范围", "暗角柔和度", "颗粒强度", "颗粒大小", "颗粒色彩")
-# 渲染链按这个顺序应用局部调整，键名与 ADJUSTMENTS 一致
-ADJUST_FUNCS = {
-    "brightness": adjust_brightness,
-    "contrast": adjust_contrast,
-    "saturation": adjust_saturation,
-    "temperature": adjust_temperature,
-    "sharpness": adjust_sharpness,
-}
+from .update_checker import RELEASES_PAGE, UpdateCheckWorker, is_newer
+from .version import app_version
 
-TOOLS = (
-    ("关闭", PhotoCanvas.TOOL_NONE),
-    ("AI 选区", PhotoCanvas.TOOL_AI),
-    ("线性", PhotoCanvas.TOOL_LINEAR),
-    ("径向", PhotoCanvas.TOOL_RADIAL),
-    ("画笔", PhotoCanvas.TOOL_BRUSH),
+log = logging.getLogger(__name__)
+
+# 三栏宽度范围（像素）：左栏放导航器+历史，右栏放卡片式工作区，中栏画布自适应
+LEFT_MIN_WIDTH = 190
+LEFT_MAX_WIDTH = 360
+LEFT_DEFAULT_WIDTH = 220
+RIGHT_MIN_WIDTH = 280
+RIGHT_MAX_WIDTH = 560
+RIGHT_DEFAULT_MIN = 320
+LAYOUT_SETTINGS_VERSION = 2
+
+# 选中的蒙版工具/AI 模式按钮用深色底白字，状态一眼可见
+CHECKED_DARK_STYLE = (
+    "QPushButton:checked { background-color: #2f3640; color: #ffffff; "
+    "border: 1px solid #1e232b; }"
 )
-
+AI_MODE_NAMES = {"new": "新选区", "add": "蒙版叠加", "subtract": "从蒙版减"}
+# 这些工具都是在蒙版层上绘制/选区，切换出蒙版页时自动退回鼠标移动模式
+MASK_PAINT_TOOLS = (
+    PhotoCanvas.TOOL_BRUSH,
+    PhotoCanvas.TOOL_LINEAR,
+    PhotoCanvas.TOOL_RADIAL,
+    PhotoCanvas.TOOL_LASSO,
+)
 
 def _format_change_delta(name, before, after, prefix=""):
     """兼容旧调用：实际描述逻辑在 app.history。"""
     return describe_change_delta(name, before, after, prefix)
 
 
-class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
+class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
+                  ExtraPanelMixin, AIPanelMixin, QMainWindow):
 
     def __init__(self):
         super().__init__()
@@ -123,9 +152,15 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._original_full = None  # 原始全分辨率图（保存时用）
         self._source_path = None    # 当前图片路径（导出时读取原始 EXIF）
         self._current = None
+        self._view_reset_pending = True  # 下次重绘时把画布缩放重置为适应窗口
         self._comparing = False
         self._split_compare_ref = None  # 对比滑杆左侧原图的引用，换图时才重建
         self._interacting = False   # 是否正在拖动（决定用低清还是高清预览）
+        self._dirty = False         # 当前编辑自打开/上次导出后是否有改动
+        self._batch_worker = None
+        self._batch_progress = None
+        self._update_worker = None
+        self._recent = []
 
         # 拖动节流：把连续的 valueChanged 合并，避免每格都渲染
         self._render_timer = QTimer(self)
@@ -148,6 +183,13 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         # 界面只有 3 根 HSL 滑块，切换颜色时显示不同通道；完整值存在这里
         self._hsl_values = list(ZERO_HSL)
         self._mask_drag_snapshot = None  # 蒙版拖拽前的副本
+        # 多蒙版：每层有独立蒙版数组和局部调整参数，画布编辑当前选中层
+        self._mask_layers = []
+        self._active_mask_index = -1
+        self._mask_name_counter = 0
+        # 蒙版页操作模式：蒙版工具 / AI 选区 / 鼠标；记住最近用的蒙版工具
+        self._last_mask_tool = PhotoCanvas.TOOL_BRUSH
+        self._last_edit_tool = PhotoCanvas.TOOL_BRUSH
 
         # AI 选区状态：SAM 懒加载，避免每次启动都把大模型读进内存
         self._ai_segmenter = None
@@ -195,30 +237,17 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         # 画布上方的缩放工具条：与蒙版工具分开，避免和 AI 单击选主体混淆
         zoom_row = QHBoxLayout()
         self._zoom_toggle = QToolButton()
-        self._zoom_toggle.setText("放大浏览")
+        self._zoom_toggle.setText("自由缩放")
         self._zoom_toggle.setCheckable(True)
         self._zoom_toggle.setToolTip(
-            "开启后拖动画布平移、滚轮缩放；此时单击不会触发 AI 选区。"
-            "也可用 Ctrl+滚轮在任意模式下缩放。"
+            "开启后拖动画布平移；此时单击不会触发 AI 选区。"
+            "滚轮随时可缩放，也可用 Ctrl+滚轮或 +/- 键。"
         )
         self._zoom_toggle.toggled.connect(self._on_zoom_tool_toggled)
         zoom_row.addWidget(self._zoom_toggle)
-        zoom_in_btn = QPushButton("放大")
-        zoom_in_btn.clicked.connect(self._canvas.zoom_in)
-        zoom_out_btn = QPushButton("缩小")
-        zoom_out_btn.clicked.connect(self._canvas.zoom_out)
         fit_btn = QPushButton("适应窗口")
         fit_btn.clicked.connect(self._canvas.reset_zoom)
-        self._navigator_toggle = QToolButton()
-        self._navigator_toggle.setText("导航器")
-        self._navigator_toggle.setCheckable(True)
-        self._navigator_toggle.setChecked(True)
-        self._navigator_toggle.setToolTip("显示/隐藏右下角的全图导航器小窗")
-        self._navigator_toggle.toggled.connect(self._canvas.set_navigator_visible)
-        zoom_row.addWidget(zoom_in_btn)
-        zoom_row.addWidget(zoom_out_btn)
         zoom_row.addWidget(fit_btn)
-        zoom_row.addWidget(self._navigator_toggle)
         zoom_row.addStretch()
         self._zoom_label = QLabel("适应窗口")
         zoom_row.addWidget(self._zoom_label)
@@ -241,16 +270,34 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             os.path.dirname(self._user_luts_dir), "Presets"
         )
         preset_group = QGroupBox("调色配方")
-        preset_row = QHBoxLayout(preset_group)
+        preset_layout = QVBoxLayout(preset_group)
+        preset_row = QHBoxLayout()
         self._preset_choice = QComboBox()
         self._preset_choice.currentIndexChanged.connect(self._on_preset_choice_changed)
-        self._save_preset_button = QPushButton("保存...")
+        self._save_preset_button = QPushButton("保存")
+        self._save_preset_button.setFixedWidth(56)
+        self._save_preset_button.setToolTip("把当前全套参数保存为配方 JSON")
         self._save_preset_button.clicked.connect(self._save_current_preset)
         self._delete_preset_button = QPushButton("删除")
+        self._delete_preset_button.setFixedWidth(56)
         self._delete_preset_button.clicked.connect(self._delete_current_preset)
         preset_row.addWidget(self._preset_choice, stretch=1)
         preset_row.addWidget(self._save_preset_button)
         preset_row.addWidget(self._delete_preset_button)
+        preset_layout.addLayout(preset_row)
+        preset_io_row = QHBoxLayout()
+        self._import_preset_button = QPushButton("导入")
+        self._import_preset_button.setFixedWidth(56)
+        self._import_preset_button.setToolTip("把别人分享的配方 JSON 导入到配方列表")
+        self._import_preset_button.clicked.connect(self._import_preset)
+        self._export_preset_button = QPushButton("导出")
+        self._export_preset_button.setFixedWidth(56)
+        self._export_preset_button.setToolTip("把当前全部参数导出成配方 JSON 分享或备份")
+        self._export_preset_button.clicked.connect(self._export_preset)
+        preset_io_row.addWidget(self._import_preset_button)
+        preset_io_row.addWidget(self._export_preset_button)
+        preset_io_row.addStretch()
+        preset_layout.addLayout(preset_io_row)
         adjust_layout.addWidget(preset_group)
 
         # 一键白平衡：自动找画面里“应该灰”的区域，算出 RGB 补偿增益
@@ -271,14 +318,20 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._build_auto_tone_group(adjust_layout)
 
         # RAW 原始参数：只在打开 RAW 时显示，改动会重新解码底层图像
-        from engine.raw import WB_LABELS, WB_MODES
-        self._raw_group = QGroupBox("RAW 原始参数（改动后重新解码）")
+        from engine.raw import DEMOSAIC_LABELS, DEMOSAIC_MODES, WB_LABELS, WB_MODES
+        self._raw_group = QGroupBox("RAW 原始参数")
+        self._raw_group.setToolTip("改动后按新参数重新解码 RAW；每项都可撤销并随配方保存")
         raw_form = QFormLayout(self._raw_group)
         self._raw_wb_combo = QComboBox()
         for mode in WB_MODES:
             self._raw_wb_combo.addItem(WB_LABELS[mode], mode)
         self._raw_wb_combo.currentIndexChanged.connect(self._on_raw_wb_changed)
         raw_form.addRow("白平衡", self._raw_wb_combo)
+        self._raw_demosaic_combo = QComboBox()
+        for mode in DEMOSAIC_MODES:
+            self._raw_demosaic_combo.addItem(DEMOSAIC_LABELS[mode], mode)
+        self._raw_demosaic_combo.currentIndexChanged.connect(self._on_raw_wb_changed)
+        raw_form.addRow("去马赛克算法", self._raw_demosaic_combo)
 
         self._raw_sliders = {}
         self._raw_labels = {}
@@ -406,6 +459,8 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         mask_page = QWidget()
         mask_layout = QVBoxLayout(mask_page)
         self._tool_group = QButtonGroup()
+        # 关闭按钮移除后没有默认互斥项，勾选状态完全由 _select_tool 统一管理
+        self._tool_group.setExclusive(False)
         self._tool_buttons = {}
         # AI 选区单独一行，突出显示（点一下就选中物体，不用手涂）
         for name, tool in TOOLS:
@@ -414,6 +469,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             ai_btn = QPushButton("AI 选区 · 点物体选中它")
             ai_btn.setToolTip("左键点击物体自动选中；Shift+左键排除某块")
             ai_btn.setCheckable(True)
+            ai_btn.setStyleSheet(CHECKED_DARK_STYLE)
             ai_btn.clicked.connect(lambda checked, t=tool: self._select_tool(t))
             self._tool_group.addButton(ai_btn)
             self._tool_buttons[tool] = ai_btn
@@ -421,11 +477,25 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
 
         ai_hint = QLabel(
             "单击=选中物体；按住拖动=补画/擦除（方向看下方模式，Shift 反转）；"
-            "选中后拖局部滑块只调整选中的部分。"
+            "选中后拖局部滑块只调整当前蒙版圈出的部分。"
         )
         ai_hint.setWordWrap(True)
         ai_hint.setStyleSheet("color: #888;")
         mask_layout.addWidget(ai_hint)
+
+        # 操作模式：在蒙版工具 / AI 选区 / 鼠标（移动图片）之间切换
+        mode_sel_row = QHBoxLayout()
+        mode_sel_row.addWidget(QLabel("操作模式"))
+        self._mask_mode_combo = QComboBox()
+        for label, key in (("蒙版", "mask"), ("AI 选区", "ai"), ("鼠标", "mouse")):
+            self._mask_mode_combo.addItem(label, key)
+        self._mask_mode_combo.setToolTip(
+            "蒙版：用渐变/画笔/套索绘制；AI 选区：点物体自动选中；"
+            "鼠标：拖动平移图片、滚轮缩放（切换出蒙版页会自动回到鼠标）"
+        )
+        self._mask_mode_combo.currentIndexChanged.connect(self._on_mask_mode_changed)
+        mode_sel_row.addWidget(self._mask_mode_combo, stretch=1)
+        mask_layout.addLayout(mode_sel_row)
 
         # 一键选区：天空 / 人物（不用手动点，算法自动找提示点）
         quick_row = QHBoxLayout()
@@ -457,31 +527,65 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         inpaint_hint.setStyleSheet("color: #888;")
         mask_layout.addWidget(inpaint_hint)
 
-        # AI 选区与当前蒙版的合成方式
-        self._ai_mode = "new"  # new / add / subtract
+        # AI 选区与当前蒙版的合成方式：默认「蒙版叠加」，新选区则新建一层蒙版
+        self._ai_mode = "add"  # new / add / subtract
         self._ai_mode_group = QButtonGroup()
+        self._ai_mode_buttons = {}
         mode_row = QHBoxLayout()
-        for label, mode in (("新选区", "new"), ("加到蒙版", "add"), ("从蒙版减", "subtract")):
+        for label, mode in (("新选区", "new"), ("蒙版叠加", "add"), ("从蒙版减", "subtract")):
             mb = QPushButton(label)
             mb.setCheckable(True)
-            mb.setChecked(mode == "new")
+            mb.setChecked(mode == self._ai_mode)
+            mb.setStyleSheet(CHECKED_DARK_STYLE)
             mb.clicked.connect(lambda checked, m=mode: self._set_ai_mode(m))
             self._ai_mode_group.addButton(mb)
+            self._ai_mode_buttons[mode] = mb
             mode_row.addWidget(mb)
         mask_layout.addLayout(mode_row)
 
-        tool_row = QHBoxLayout()
+        # 蒙版工具按钮排成两行，收窄卡片宽度（避免右栏默认过宽）
+        tool_row = QGridLayout()
+        tool_row.setHorizontalSpacing(6)
+        tool_row.setVerticalSpacing(6)
+        tool_buttons = []
         for name, tool in TOOLS:
             if tool == PhotoCanvas.TOOL_AI:
                 continue
             btn = QPushButton(name)
             btn.setCheckable(True)
-            btn.setChecked(tool == PhotoCanvas.TOOL_NONE)
+            btn.setStyleSheet(CHECKED_DARK_STYLE)
             btn.clicked.connect(lambda checked, t=tool: self._select_tool(t))
             self._tool_group.addButton(btn)
             self._tool_buttons[tool] = btn
-            tool_row.addWidget(btn)
+            tool_buttons.append(btn)
+        for i, btn in enumerate(tool_buttons):
+            tool_row.addWidget(btn, i // 2, i % 2)
         mask_layout.addLayout(tool_row)
+
+        # 已有蒙版列表：可勾选可见性、切换当前编辑对象、新建/重命名/删除
+        mask_group = QGroupBox("蒙版")
+        self._mask_group = mask_group
+        mask_group_layout = QVBoxLayout(mask_group)
+        self._mask_list = QListWidget()
+        self._mask_list.setMinimumHeight(64)
+        self._mask_list.setMaximumHeight(110)
+        self._mask_list.setToolTip("勾选控制是否生效；单击切换当前编辑的蒙版")
+        self._mask_list.currentRowChanged.connect(self._on_mask_row_changed)
+        self._mask_list.itemChanged.connect(self._on_mask_item_changed)
+        mask_group_layout.addWidget(self._mask_list)
+        mask_btn_row = QHBoxLayout()
+        self._new_mask_button = QPushButton("新建")
+        self._new_mask_button.setToolTip("新建一个空蒙版，用画笔或渐变绘制")
+        self._new_mask_button.clicked.connect(self._on_new_mask_clicked)
+        self._rename_mask_button = QPushButton("重命名")
+        self._rename_mask_button.clicked.connect(self._on_rename_mask_clicked)
+        self._delete_mask_button = QPushButton("删除")
+        self._delete_mask_button.clicked.connect(self._on_delete_mask_clicked)
+        for btn in (self._new_mask_button, self._rename_mask_button,
+                    self._delete_mask_button):
+            mask_btn_row.addWidget(btn)
+        mask_group_layout.addLayout(mask_btn_row)
+        mask_layout.addWidget(mask_group)
 
         # 局部调整：亮度/对比度/饱和度/色温/锐化，只作用于蒙版选中的区域
         self._local_sliders = {}
@@ -511,11 +615,9 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         mask_row = QHBoxLayout()
         self._show_mask_button = QPushButton("显示蒙版")
         self._show_mask_button.setCheckable(True)
+        self._show_mask_button.setStyleSheet(CHECKED_DARK_STYLE)
         self._show_mask_button.toggled.connect(self._canvas.set_show_mask)
-        self._clear_mask_button = QPushButton("清除蒙版")
-        self._clear_mask_button.clicked.connect(self._clear_mask)
         mask_row.addWidget(self._show_mask_button)
-        mask_row.addWidget(self._clear_mask_button)
         mask_layout.addLayout(mask_row)
         mask_layout.addStretch()
 
@@ -558,6 +660,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         crop_layout.addStretch()
         self._tabs.addTab(crop_page, "裁剪")
         self._tabs.addTab(mask_page, "蒙版")
+        self._refresh_mask_list()
 
         # ===== 分页：滤镜 =====
         filter_page = QWidget()
@@ -576,9 +679,10 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         custom_row.addWidget(self._refresh_luts_button)
         custom_row.addWidget(self._restore_defaults_button)
         filter_layout.addLayout(custom_row)
-        self._luts_path_label = QLabel(f"滤镜文件夹（可增删 .cube）：\n{self._user_luts_dir}")
+        self._luts_path_label = QLabel("滤镜文件夹：文档/AuroraMate/LUTs（可增删 .cube 后点「刷新」）")
         self._luts_path_label.setWordWrap(True)
         self._luts_path_label.setStyleSheet("color: #888;")
+        self._luts_path_label.setToolTip(f"完整路径：\n{self._user_luts_dir}")
         filter_layout.addWidget(self._luts_path_label)
 
         self._filter_list = QListWidget()
@@ -658,61 +762,84 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._tabs.addTab(effects_page, "效果")
 
         self._build_ai_page()
+        self._mask_tab_index = self._tabs.indexOf(mask_page)
+        self._last_tab_index = self._tabs.currentIndex()
+        self._tabs.currentChanged.connect(self._on_tab_changed)
 
         self._load_filter_presets()
         self._load_preset_list()
 
-        # 左侧：历史步骤常驻，切换右侧分页不受影响
-        left_panel = QVBoxLayout()
+        # 左侧：导航器在上、历史步骤在下，常驻显示，切换右侧分页不受影响
+        left_widget = QWidget()
+        left_panel = QVBoxLayout(left_widget)
+        left_panel.setContentsMargins(8, 8, 8, 8)
+        left_panel.setSpacing(6)
+        self._nav_title = QLabel("导航器")
+        left_panel.addWidget(self._nav_title)
+        # 导航器从画布浮窗移到左栏；加入布局会自动改父控件，画布不再负责定位
+        self._nav_widget = self._canvas.navigator()
+        left_panel.addWidget(self._nav_widget, 0, Qt.AlignHCenter)
+        left_panel.addSpacing(14)  # 历史记录往下移一点，和导航器拉开距离
         left_panel.addWidget(QLabel("历史步骤"))
         self._history_list = QListWidget()
         self._history_list.currentRowChanged.connect(self._on_history_clicked)
         left_panel.addWidget(self._history_list, stretch=1)
-        left_widget = QWidget()
-        left_widget.setLayout(left_panel)
-        left_widget.setMinimumWidth(180)
-        left_widget.setMaximumWidth(260)
+        self._left_widget = left_widget
+        left_widget.setMinimumWidth(LEFT_MIN_WIDTH)
+        left_widget.setMaximumWidth(LEFT_MAX_WIDTH)
 
-        # 中栏与右栏之间用可拖动分隔条，右侧宽度可在 260~560px 间自由调整
-        RIGHT_MIN_WIDTH = 260
-        RIGHT_MAX_WIDTH = 560
         center_widget = QWidget()
         center_widget.setLayout(center)
+        self._center_widget = center_widget
 
         # 右侧：工作区分页（调整 / 裁剪 / 蒙版 / 滤镜 / 效果 / AI 功能）
         right_panel = QVBoxLayout()
         right_panel.addWidget(self._tabs)
         right_widget = QWidget()
         right_widget.setLayout(right_panel)
+        self._right_widget = right_widget
         right_widget.setMinimumWidth(RIGHT_MIN_WIDTH)
         right_widget.setMaximumWidth(RIGHT_MAX_WIDTH)
 
+        # 三栏都放进可拖动分隔条：左栏 / 画布+直方图 / 右栏
         self._main_splitter = QSplitter(Qt.Horizontal)
         self._main_splitter.setChildrenCollapsible(False)
         self._main_splitter.setHandleWidth(6)
+        self._main_splitter.addWidget(left_widget)
         self._main_splitter.addWidget(center_widget)
         self._main_splitter.addWidget(right_widget)
-        self._main_splitter.setStretchFactor(0, 1)
-        self._main_splitter.setStretchFactor(1, 0)
+        self._main_splitter.setStretchFactor(0, 0)
+        self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setStretchFactor(2, 0)
+        default_right = self._default_right_width()
+        default_left = LEFT_DEFAULT_WIDTH
         self._main_splitter.setSizes([
-            max(400, self.width() - 180 - 320), 320
+            default_left,
+            max(300, self.width() - default_left - default_right),
+            default_right,
         ])
         self._main_splitter.setStyleSheet(
             "QSplitter::handle { background: #e5e7eb; }"
             "QSplitter::handle:hover { background: #93c5fd; }"
         )
 
-        # 三栏：左历史 | (中画布+直方图 | 可拖动分隔条 | 右工作区)
-        layout = QHBoxLayout()
-        layout.addWidget(left_widget)
-        layout.addWidget(self._main_splitter, stretch=1)
+        # 整个窗口由三栏分隔条占满
+        layout = QVBoxLayout()
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._main_splitter)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
 
+        self.setAcceptDrops(True)
         self._create_menu()
+        self._recent = load_recent_files()
+        self._refresh_recent_menu()
+        self._restore_settings()
         self._update_history_actions()
         self._refresh_history_list()
+        # 默认进入鼠标模式（移动图片/滚轮缩放），避免一上来就是蒙版画笔
+        self._select_tool(PhotoCanvas.TOOL_ZOOM)
         self.statusBar().showMessage("就绪")
 
     def _make_slider(self, low, high):
@@ -744,6 +871,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         save_action.setShortcut("Ctrl+S")
         save_action.triggered.connect(self._save_image)
         file_menu.addAction(save_action)
+        self._recent_menu = file_menu.addMenu("最近打开")
         batch_action = QAction("批量导出文件夹...", self)
         batch_action.triggered.connect(self._batch_export)
         file_menu.addAction(batch_action)
@@ -765,8 +893,46 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._redo_action.setShortcuts([QKeySequence.Redo, QKeySequence("Ctrl+Shift+Z")])
         self._redo_action.triggered.connect(self._redo)
         edit_menu.addAction(self._redo_action)
+        edit_menu.addSeparator()
+        copy_action = QAction("复制调整参数", self)
+        copy_action.setShortcut("Ctrl+Shift+C")
+        copy_action.triggered.connect(self._copy_adjustments)
+        edit_menu.addAction(copy_action)
+        paste_action = QAction("粘贴调整参数", self)
+        paste_action.setShortcut("Ctrl+Shift+V")
+        paste_action.triggered.connect(self._paste_adjustments)
+        edit_menu.addAction(paste_action)
+
+        view_menu = self.menuBar().addMenu("视图")
+        zoom_in_action = QAction("放大", self)
+        zoom_in_action.setShortcuts([QKeySequence("+"), QKeySequence("=")])
+        zoom_in_action.triggered.connect(self._canvas.zoom_in)
+        view_menu.addAction(zoom_in_action)
+        zoom_out_action = QAction("缩小", self)
+        zoom_out_action.setShortcut("-")
+        zoom_out_action.triggered.connect(self._canvas.zoom_out)
+        view_menu.addAction(zoom_out_action)
+        fit_action = QAction("适应窗口", self)
+        fit_action.setShortcut("0")
+        fit_action.triggered.connect(self._canvas.reset_zoom)
+        view_menu.addAction(fit_action)
+        actual_action = QAction("实际大小 1:1", self)
+        actual_action.setShortcut("1")
+        actual_action.triggered.connect(self._canvas.zoom_actual)
+        view_menu.addAction(actual_action)
 
         help_menu = self.menuBar().addMenu("帮助")
+        shortcuts_action = QAction("快捷键一览", self)
+        shortcuts_action.setShortcut("F1")
+        shortcuts_action.triggered.connect(self._show_shortcuts)
+        help_menu.addAction(shortcuts_action)
+        update_action = QAction("检查更新", self)
+        update_action.triggered.connect(self._check_updates)
+        help_menu.addAction(update_action)
+        log_action = QAction("打开日志文件夹", self)
+        log_action.triggered.connect(self._open_log_folder)
+        help_menu.addAction(log_action)
+        help_menu.addSeparator()
         about_action = QAction("关于 AuroraMate", self)
         about_action.triggered.connect(self._show_about)
         help_menu.addAction(about_action)
@@ -796,11 +962,22 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         return (self._original_full, self._original, self._original_fast)
 
     def _snapshot(self, label, force=False):
-        """把当前完整状态（全局滑块+局部参数组+蒙版+图像引用）记为一步历史。"""
+        """把当前完整状态（全局滑块+局部参数组+多蒙版+图像引用）记为一步历史。"""
         state = self._current_state()
         local = self._current_local()
         filt = self._current_filter()
-        mask = None if self._canvas.mask() is None else self._canvas.mask().copy()
+        layers = clone_layers(self._mask_layers)
+        active = self._active_mask_layer()
+        if active is not None and active.mask is not None:
+            mask = np.array(active.mask, dtype=np.float32)
+            step_masks = layers
+        elif not self._mask_layers and self._canvas.mask() is not None:
+            # 兼容直接往画布写单蒙版的旧调用方式
+            mask = np.array(self._canvas.mask(), dtype=np.float32)
+            step_masks = None
+        else:
+            mask = None
+            step_masks = layers
         image_ref = self._current_image_ref()
         cur = self._history[self._history_index]
         same_images = cur.image_ref is not None and all(
@@ -816,20 +993,29 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         cur_effects = tuple(getattr(cur, "effects", None) or DEFAULT_EFFECTS)
         extra_now = self._current_extra()
         cur_extra = getattr(cur, "extra", None)
+        cur_masks = getattr(cur, "masks", None)
+        if cur_masks is not None:
+            masks_same = layers_equal(layers, cur_masks)
+        else:
+            masks_same = (
+                not layers and self._masks_equal(mask, cur.mask) and local == cur.local
+            )
         if not force and state == cur.state and local == cur.local and filt == cur.filter \
                 and self._raw_equal(raw_now, cur_raw) \
                 and hsl_now == cur_hsl and wb_now == cur_wb and effects_now == cur_effects \
                 and extra_now == normalize_extra(cur_extra) \
-                and self._masks_equal(mask, cur.mask) and same_images:
+                and masks_same and same_images:
             return
         self._history = self._history[: self._history_index + 1]
         self._history.append(
             HistoryStep(
                 state, local, mask, label, image_ref, filt, raw_now,
                 hsl_now, wb_now, effects_now, extra_now,
+                step_masks, self._active_mask_index,
             )
         )
         self._history_index = len(self._history) - 1
+        self._dirty = True
         self._update_history_actions()
         self._refresh_history_list()
         # 参数被改动后取消配方选中，否则再选同一个配方不会触发信号
@@ -840,12 +1026,15 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             self._delete_preset_button.setEnabled(False)
         self._trim_history()
 
-    def _trim_history(self, limit=MAX_HISTORY_STEPS):
-        """把历史控制在 limit 步以内，淘汰最早步骤的图像/蒙版引用以释放内存。"""
+    def _trim_history(self, limit=MAX_HISTORY_STEPS, max_bytes=MAX_HISTORY_BYTES):
+        """把历史控制在 limit 步且总内存不超过 max_bytes，淘汰最早步骤释放内存。"""
         self._history, self._history_index, trimmed = trim_history(
             self._history, self._history_index, limit
         )
-        if trimmed:
+        self._history, self._history_index, memory_trimmed = trim_history_by_memory(
+            self._history, self._history_index, max_bytes
+        )
+        if trimmed or memory_trimmed:
             self._update_history_actions()
             self._refresh_history_list()
 
@@ -869,7 +1058,6 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             self._labels[key].setText(str(value))
         self._update_temperature_label()
         self._histogram.set_tones(*step.state[5:])
-        self._restore_local(step.local)
         self._restore_hsl(getattr(step, "hsl", None))
         self._restore_wb_gains(getattr(step, "wb", None))
         self._restore_effects(getattr(step, "effects", None))
@@ -879,7 +1067,35 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         raw = getattr(step, "raw", None)
         if raw is not None:
             self._set_raw_controls(raw)
-        self._canvas.set_mask(step.mask)
+        # 恢复蒙版层（新历史带 masks 列表；旧历史只有单个 mask）
+        step_masks = getattr(step, "masks", None)
+        if step_masks is not None:
+            self._mask_layers = clone_layers(step_masks)
+            if self._mask_layers:
+                active_idx = int(getattr(step, "active_mask", -1))
+                self._active_mask_index = max(0, min(len(self._mask_layers) - 1, active_idx))
+            else:
+                self._active_mask_index = -1
+            layer = self._active_mask_layer()
+            self._canvas.set_mask(layer.mask if layer is not None else None)
+            self._restore_local(layer.local if layer is not None else ZERO_LOCAL)
+            self._refresh_mask_list()
+        elif step.mask is not None:
+            self._mask_layers = [MaskLayer(
+                "蒙版 1", np.array(step.mask, dtype=np.float32), tuple(step.local)
+            )]
+            self._active_mask_index = 0
+            self._mask_name_counter = max(self._mask_name_counter, 1)
+            self._canvas.set_mask(self._mask_layers[0].mask)
+            self._restore_local(self._mask_layers[0].local)
+            self._refresh_mask_list()
+        else:
+            self._mask_layers = []
+            self._active_mask_index = -1
+            self._canvas.set_mask(None)
+            self._restore_local(step.local)
+            self._refresh_mask_list()
+        self._dirty = self._history_index != 0
         self._render()
 
     # ---------- 交互信号 ----------
@@ -901,7 +1117,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._drag_start = self._current_state()
         self._interacting = True
 
-    def _on_tones_changed(self, shadows, midtones, highlights):
+    def _on_tones_changed(self, *tones):
         self._request_render()
 
     def _on_tone_drag_finished(self):
@@ -923,6 +1139,9 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             if sender is self._local_sliders[key]:
                 self._local_labels[key].setText(str(value))
                 break
+        layer = self._active_mask_layer()
+        if layer is not None:
+            layer.local = self._current_local()
         if self._interacting:
             self._request_render()  # 拖动中：节流 + 低清
         else:
@@ -955,12 +1174,17 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         """把一组局部参数恢复到滑块（兼容旧历史里单个整数的写法）。"""
         if not isinstance(values, (tuple, list)):
             values = (values,) + (0,) * (len(ADJUSTMENTS) - 1)
+        restored = []
         for (_name, key, _low, _high), value in zip(ADJUSTMENTS, values):
             slider = self._local_sliders[key]
             slider.blockSignals(True)
             slider.setValue(value)
             slider.blockSignals(False)
-            self._local_labels[key].setText(str(value))
+            self._local_labels[key].setText(str(slider.value()))
+            restored.append(int(slider.value()))
+        layer = self._active_mask_layer()
+        if layer is not None:
+            layer.local = tuple(restored)
 
     # ---------- HSL 分区调色 ----------
 
@@ -1091,46 +1315,238 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._snapshot("清除白平衡")
         self.statusBar().showMessage("已清除白平衡（可 Ctrl+Z 撤销）")
 
+    # ---------- 多蒙版管理 ----------
+
+    def _active_mask_layer(self):
+        """当前选中的蒙版层；没有或下标失效返回 None。"""
+        if 0 <= self._active_mask_index < len(self._mask_layers):
+            return self._mask_layers[self._active_mask_index]
+        return None
+
+    def _next_mask_name(self):
+        existing = {layer.name for layer in self._mask_layers}
+        while True:
+            self._mask_name_counter += 1
+            name = f"蒙版 {self._mask_name_counter}"
+            if name not in existing:
+                return name
+
+    def _new_mask_layer(self, mask=None, select=True, name=None):
+        """追加一个蒙版层；select=True 时设为当前层并同步画布/局部滑块。"""
+        if mask is not None:
+            mask = np.array(mask, dtype=np.float32)
+        layer = MaskLayer(name or self._next_mask_name(), mask, ZERO_LOCAL, True)
+        self._mask_layers.append(layer)
+        if select:
+            self._active_mask_index = len(self._mask_layers) - 1
+            self._canvas.set_mask(layer.mask)
+            self._restore_local(layer.local)
+        self._refresh_mask_list()
+        return layer
+
+    def _refresh_mask_list(self):
+        """把蒙版列表控件与 _mask_layers 同步（不触发 itemChanged 递归）。"""
+        widget = getattr(self, "_mask_list", None)
+        if widget is None:
+            return
+        widget.blockSignals(True)
+        widget.clear()
+        for layer in self._mask_layers:
+            item = QListWidgetItem(layer.name)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if layer.visible else Qt.Unchecked)
+            widget.addItem(item)
+        if 0 <= self._active_mask_index < len(self._mask_layers):
+            widget.setCurrentRow(self._active_mask_index)
+        else:
+            widget.setCurrentRow(-1)
+        widget.blockSignals(False)
+
+    def _select_mask_layer(self, index):
+        """切换当前编辑的蒙版层，把它的蒙版与局部参数载入画布/滑块。"""
+        if not (0 <= index < len(self._mask_layers)):
+            self._active_mask_index = -1
+            self._canvas.set_mask(None)
+            self._restore_local(ZERO_LOCAL)
+            self._refresh_mask_list()
+            return
+        self._active_mask_index = index
+        layer = self._mask_layers[index]
+        self._canvas.set_mask(layer.mask)
+        self._restore_local(layer.local)
+        self._refresh_mask_list()
+
+    def _clear_all_masks(self):
+        """清空全部蒙版层（打开新图/重置/AI 消除后调用，不记历史）。"""
+        self._mask_layers = []
+        self._active_mask_index = -1
+        self._canvas.set_mask(None)
+        self._ai_points = []
+        self._restore_local(ZERO_LOCAL)
+        self._refresh_mask_list()
+
+    def _sync_active_mask_from_canvas(self):
+        """画布绘制/选区改动了当前蒙版数组后，写回当前蒙版层。"""
+        layer = self._active_mask_layer()
+        if layer is not None:
+            layer.mask = self._canvas.mask()
+
+    def _on_mask_row_changed(self, row):
+        if row == self._active_mask_index or not (0 <= row < len(self._mask_layers)):
+            return
+        self._select_mask_layer(row)
+        self._render()
+
+    def _on_mask_item_changed(self, item):
+        row = self._mask_list.row(item)
+        if not (0 <= row < len(self._mask_layers)):
+            return
+        layer = self._mask_layers[row]
+        visible = item.checkState() == Qt.Checked
+        if layer.visible == visible:
+            return
+        layer.visible = visible
+        self._render()
+        action = "显示" if visible else "隐藏"
+        self._snapshot(f"蒙版：{action} {layer.name}")
+
+    def _on_new_mask_clicked(self):
+        if self._original is None:
+            QMessageBox.information(self, "提示", "请先打开一张照片。")
+            return
+        w, h = self._original.size
+        layer = self._new_mask_layer(np.zeros((h, w), dtype=np.float32), select=True)
+        if not self._show_mask_button.isChecked():
+            self._show_mask_button.setChecked(True)
+        self._snapshot(f"新建蒙版：{layer.name}")
+        self._render()
+        self.statusBar().showMessage(
+            f"已新建 {layer.name}：用画笔或渐变绘制，局部滑块只作用于它"
+        )
+
+    def _on_rename_mask_clicked(self):
+        layer = self._active_mask_layer()
+        if layer is None:
+            return
+        name, ok = QInputDialog.getText(
+            self, "重命名蒙版", "蒙版名称：", text=layer.name
+        )
+        name = (name or "").strip()
+        if not ok or not name or name == layer.name:
+            return
+        layer.name = name
+        self._refresh_mask_list()
+        self._snapshot(f"蒙版：重命名为 {name}")
+
+    def _on_delete_mask_clicked(self):
+        layer = self._active_mask_layer()
+        if layer is None:
+            return
+        index = self._active_mask_index
+        del self._mask_layers[index]
+        if self._mask_layers:
+            self._select_mask_layer(min(index, len(self._mask_layers) - 1))
+        else:
+            self._active_mask_index = -1
+            self._canvas.set_mask(None)
+            self._restore_local(ZERO_LOCAL)
+            self._refresh_mask_list()
+        self._ai_points = []
+        self._snapshot(f"删除蒙版：{layer.name}")
+        self._render()
+        self.statusBar().showMessage(f"已删除 {layer.name}（可 Ctrl+Z 撤销）")
+
     def _on_mask_drag_started(self):
         self._interacting = True
-        m = self._canvas.mask()
-        self._mask_drag_snapshot = None if m is None else m.copy()
+        if self._active_mask_layer() is None:
+            # 还没有蒙版（或上次删光了）：开始绘制时自动新建一层
+            self._new_mask_layer(self._canvas.mask(), select=True)
+        self._mask_drag_snapshot = clone_layers(self._mask_layers)
 
     def _on_mask_changed(self):
+        self._sync_active_mask_from_canvas()
         self._request_render()
 
     def _on_mask_drag_finished(self):
         self._interacting = False
         self._render_timer.stop()
         self._render()
+        self._sync_active_mask_from_canvas()
         tool = self._current_tool_name()
-        snapshot = self._mask_drag_snapshot
-        cur_mask = self._canvas.mask()
-        if not self._masks_equal(snapshot, cur_mask):
+        if not layers_equal(self._mask_drag_snapshot, self._mask_layers):
             self._snapshot(f"蒙版：{tool}")
         self._mask_drag_snapshot = None
 
     def _current_tool_name(self):
         for name, tool in TOOLS:
-            if tool == PhotoCanvas.TOOL_NONE:
-                continue
-            if self._tool_buttons[tool].isChecked():
+            btn = self._tool_buttons.get(tool)
+            if btn is not None and btn.isChecked():
                 return name
         return "画笔"
 
+    def _on_tab_changed(self, index):
+        """从蒙版页切换到其他分页时自动退回鼠标模式，避免光标仍是蒙版画笔。"""
+        previous = getattr(self, "_last_tab_index", index)
+        self._last_tab_index = index
+        if previous != getattr(self, "_mask_tab_index", -1):
+            return
+        if index == getattr(self, "_mask_tab_index", -1):
+            return
+        canvas = getattr(self, "_canvas", None)
+        if canvas is not None and canvas.tool() != PhotoCanvas.TOOL_ZOOM:
+            self._select_tool(PhotoCanvas.TOOL_ZOOM)
+
+    def _sync_mask_mode_combo(self, tool):
+        """让蒙版页的操作模式下拉框与当前工具保持一致。"""
+        combo = getattr(self, "_mask_mode_combo", None)
+        if combo is None:
+            return
+        if tool == PhotoCanvas.TOOL_AI:
+            key = "ai"
+        elif tool in MASK_PAINT_TOOLS:
+            key = "mask"
+        else:
+            key = "mouse"
+        idx = combo.findData(key)
+        if idx >= 0 and combo.currentIndex() != idx:
+            combo.blockSignals(True)
+            combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+
+    def _on_mask_mode_changed(self, index):
+        """蒙版页操作模式切换：蒙版 / AI 选区 / 鼠标。"""
+        combo = self._mask_mode_combo
+        key = combo.itemData(index) if 0 <= index < combo.count() else None
+        if key == "ai":
+            self._select_tool(PhotoCanvas.TOOL_AI)
+        elif key == "mouse":
+            self._select_tool(PhotoCanvas.TOOL_ZOOM)
+        elif key == "mask":
+            tool = getattr(self, "_last_mask_tool", PhotoCanvas.TOOL_BRUSH)
+            if tool not in MASK_PAINT_TOOLS:
+                tool = PhotoCanvas.TOOL_BRUSH
+            self._select_tool(tool)
+
     def _on_zoom_tool_toggled(self, checked):
-        """放大浏览是独立模式：开启时不碰蒙版工具按钮，也不会触发 AI 选区。"""
+        """自由缩放开关：与鼠标模式（拖动平移）互相同步。"""
         if checked:
-            self._canvas.set_tool(PhotoCanvas.TOOL_ZOOM)
+            self._select_tool(PhotoCanvas.TOOL_ZOOM)
             self.statusBar().showMessage(
-                "放大浏览：拖动平移，Ctrl+滚轮缩放，双击切换适应窗口 / 2×；单击不会触发 AI 选区"
+                "鼠标模式：拖动平移，滚轮缩放，双击切换适应窗口 / 2×；单击不会触发 AI 选区"
             )
         else:
-            tool = next(
-                (t for t, btn in self._tool_buttons.items() if btn.isChecked()),
-                PhotoCanvas.TOOL_NONE,
+            in_mask_tab = (
+                getattr(self, "_tabs", None) is not None
+                and self._tabs.currentIndex() == getattr(self, "_mask_tab_index", -1)
             )
-            self._canvas.set_tool(tool)
+            if not in_mask_tab:
+                # 非蒙版页关掉自由缩放：只变成普通箭头鼠标，不再激活蒙版画笔
+                self._select_tool(PhotoCanvas.TOOL_NONE)
+                return
+            tool = getattr(self, "_last_edit_tool", PhotoCanvas.TOOL_BRUSH)
+            if tool in (PhotoCanvas.TOOL_ZOOM, PhotoCanvas.TOOL_NONE):
+                tool = PhotoCanvas.TOOL_BRUSH
+            self._select_tool(tool)
 
     def _on_zoom_changed(self, zoom):
         self._zoom_label.setText(
@@ -1138,21 +1554,30 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         )
 
     def _select_tool(self, tool):
-        # 点了蒙版工具就自动退出放大浏览，避免两种单击含义混在一起
-        if getattr(self, "_zoom_toggle", None) is not None and self._zoom_toggle.isChecked():
-            self._zoom_toggle.blockSignals(True)
-            self._zoom_toggle.setChecked(False)
-            self._zoom_toggle.blockSignals(False)
+        """统一切换画布工具：同步工具按钮、自由缩放开关与操作模式下拉框。"""
+        if tool in MASK_PAINT_TOOLS:
+            self._last_mask_tool = tool
+        if tool in MASK_PAINT_TOOLS or tool == PhotoCanvas.TOOL_AI:
+            self._last_edit_tool = tool
+        toggle = getattr(self, "_zoom_toggle", None)
+        if toggle is not None:
+            want = (tool == PhotoCanvas.TOOL_ZOOM)
+            if toggle.isChecked() != want:
+                toggle.blockSignals(True)
+                toggle.setChecked(want)
+                toggle.blockSignals(False)
         self._canvas.set_tool(tool)
-        for t, btn in self._tool_buttons.items():
+        for t, btn in getattr(self, "_tool_buttons", {}).items():
             btn.setChecked(t == tool)
-        # 选中任何蒙版工具时自动打开蒙版预览，方便看到涂在哪里
-        if tool != PhotoCanvas.TOOL_NONE and not self._show_mask_button.isChecked():
+        self._sync_mask_mode_combo(tool)
+        # 选中任何蒙版工具或 AI 选区时自动打开蒙版预览，方便看到涂在哪里
+        if (tool in MASK_PAINT_TOOLS or tool == PhotoCanvas.TOOL_AI) and \
+                not self._show_mask_button.isChecked():
             self._show_mask_button.setChecked(True)
 
     def _clear_mask(self):
-        self._canvas.set_mask(None)
-        self._ai_points = []
+        """清空全部蒙版并记一步历史（兼容旧调用）。"""
+        self._clear_all_masks()
         self._snapshot("清除蒙版")
         self._render()
 
@@ -1161,16 +1586,33 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
     def _set_ai_mode(self, mode):
         """切换 AI 选区与当前蒙版的合成方式，同时切换画布的拖动方向。"""
         self._ai_mode = mode
+        for m, btn in getattr(self, "_ai_mode_buttons", {}).items():
+            btn.blockSignals(True)
+            btn.setChecked(m == mode)
+            btn.blockSignals(False)
         # 从蒙版减模式下，拖动默认擦除（等同橡皮）；其余模式拖动默认补画
         self._canvas.set_ai_drag_erase(mode == "subtract")
         # 切换模式后，上一次的点提示不再适用，下次点击重新开始
         self._ai_points = []
         hints = {
-            "new": "新选区：点击替换蒙版；拖动补画，Shift+拖动擦除",
-            "add": "加到蒙版：逐个点击并入物体；拖动补画，Shift+拖动擦除",
+            "new": "新选区：点击新建一个蒙版；拖动补画，Shift+拖动擦除",
+            "add": "蒙版叠加：逐个点击并入当前蒙版；拖动补画，Shift+拖动擦除",
             "subtract": "从蒙版减：点击挖掉选中区域；拖动即擦除（橡皮），Shift+拖动补画",
         }
-        self.statusBar().showMessage(hints[mode])
+        self.statusBar().showMessage(hints.get(mode, ""))
+
+    def _apply_ai_mask_result(self, selected, mode):
+        """按模式把 AI 选区写入蒙版层：新选区新建一层，其余并入当前层。"""
+        selected = np.array(selected, dtype=np.float32)
+        current_layer = self._active_mask_layer()
+        if mode == "new" or current_layer is None:
+            layer = self._new_mask_layer(selected, select=True)
+            self._canvas.set_mask(layer.mask)
+        else:
+            combined = self._combine_ai_mask(current_layer.mask, selected, mode)
+            current_layer.mask = np.array(combined, dtype=np.float32)
+            self._canvas.set_mask(current_layer.mask)
+        self._refresh_mask_list()
 
     @staticmethod
     def _combine_ai_mask(current, selected, mode):
@@ -1235,16 +1677,23 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
                 self._ai_points = points_before
                 raise
             # 加/减模式下每次点击都是独立物体，分割后清空点集，避免下次误累积
+            point_count = len(self._ai_points)
             if self._ai_mode in ("add", "subtract"):
                 self._ai_points = []
 
             # SAM 用的是预览图，返回的蒙版尺寸正好和画布一致，无需缩放
-            combined = self._combine_ai_mask(self._canvas.mask(), mask, self._ai_mode)
-            self._canvas.set_mask(combined)
+            if (self._ai_mode == "new" and point_count > 1
+                    and self._active_mask_layer() is not None):
+                # 新选区模式下多次点击是在精修同一个物体，替换当前新层的蒙版
+                layer = self._active_mask_layer()
+                layer.mask = np.array(mask, dtype=np.float32)
+                self._canvas.set_mask(layer.mask)
+            else:
+                self._apply_ai_mask_result(mask, self._ai_mode)
             self._render()
-            mode_name = {"new": "新选区", "add": "加到蒙版", "subtract": "从蒙版减"}[self._ai_mode]
+            mode_name = AI_MODE_NAMES[self._ai_mode]
             self._snapshot(
-                f"AI {mode_name} · {len(self._ai_points)} 点 · 得分 {score:.2f}"
+                f"AI {mode_name} · {point_count} 点 · 得分 {score:.2f}"
             )
             self.statusBar().showMessage(
                 f"AI {mode_name}完成（得分 {score:.2f}）。可直接拖动微调，Shift+拖动擦除。"
@@ -1265,9 +1714,8 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         return segmenter
 
     def _apply_ai_result(self, mask, score, label):
-        """把 AI 蒙版按当前模式合成、写画布、渲染、记历史。"""
-        combined = self._combine_ai_mask(self._canvas.mask(), mask, self._ai_mode)
-        self._canvas.set_mask(combined)
+        """把 AI 蒙版按当前模式写入当前/新建蒙版层、渲染、记历史。"""
+        self._apply_ai_mask_result(mask, self._ai_mode)
         self._render()
         self._snapshot(label)
         self.statusBar().showMessage(f"{label}（得分 {score:.2f}）。可拖动微调，Shift+拖动擦除。")
@@ -1287,7 +1735,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             import importlib
             smart = importlib.import_module("ai.smart_mask")
             mask, score, note = smart.select_sky(segmenter, np.array(self._original))
-            mode_name = {"new": "新选区", "add": "加到蒙版", "subtract": "从蒙版减"}[self._ai_mode]
+            mode_name = AI_MODE_NAMES[self._ai_mode]
             self._apply_ai_result(mask, score, f"AI 选天空 · {mode_name}")
             if note:
                 self.statusBar().showMessage(f"选天空完成：{note}。按模式已合成蒙版，可拖动微调。")
@@ -1316,7 +1764,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
                 self.statusBar().showMessage(note)
                 QMessageBox.information(self, "一键选人物", note)
                 return
-            mode_name = {"new": "新选区", "add": "加到蒙版", "subtract": "从蒙版减"}[self._ai_mode]
+            mode_name = AI_MODE_NAMES[self._ai_mode]
             self._apply_ai_result(mask, score, f"AI 选人物 · {mode_name}")
             self.statusBar().showMessage(f"{note}，已合成蒙版（得分 {score:.2f}）。可拖动微调。")
         except Exception as e:
@@ -1324,215 +1772,6 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             self.statusBar().showMessage(f"一键选人物失败：{e}")
         finally:
             self._ai_busy = False
-
-    # ---------- 滤镜 ----------
-
-    def _get_user_luts_dir(self):
-        """用户自定义 LUT 目录：文档/AuroraMate/LUTs，打包成 exe 后仍可写。"""
-        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
-        if not docs:
-            docs = os.path.expanduser("~")
-        return os.path.normpath(os.path.join(docs, "AuroraMate", "LUTs"))
-
-    def _builtin_luts_dir(self):
-        """程序自带的 5 款 LUT 只读源目录（打包后在 _MEIPASS 里）。"""
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        return os.path.join(root, "resources", "luts")
-
-    def _seed_builtin_luts(self):
-        """把内置 LUT 补进用户目录：只复制缺失文件，不覆盖用户改过的。"""
-        src = self._builtin_luts_dir()
-        try:
-            os.makedirs(self._user_luts_dir, exist_ok=True)
-            for name in sorted(os.listdir(src)):
-                if not name.lower().endswith(".cube"):
-                    continue
-                dst = os.path.join(self._user_luts_dir, name)
-                if not os.path.exists(dst):
-                    shutil.copy2(os.path.join(src, name), dst)
-            marker = os.path.join(self._user_luts_dir, ".auroramate_seeded")
-            if not os.path.exists(marker):
-                with open(marker, "w", encoding="utf-8") as fh:
-                    fh.write("AuroraMate 已复制默认滤镜到本文件夹，可自由修改或删除。\n")
-        except Exception as e:
-            self.statusBar().showMessage(f"初始化滤镜文件夹失败：{e}")
-
-    def _restore_default_luts(self):
-        """把被删掉的内置滤镜复制回来，已存在的同名文件不覆盖。"""
-        src = self._builtin_luts_dir()
-        restored = 0
-        try:
-            os.makedirs(self._user_luts_dir, exist_ok=True)
-            for name in sorted(os.listdir(src)):
-                if not name.lower().endswith(".cube"):
-                    continue
-                dst = os.path.join(self._user_luts_dir, name)
-                if not os.path.exists(dst):
-                    shutil.copy2(os.path.join(src, name), dst)
-                    restored += 1
-        except Exception as e:
-            QMessageBox.warning(self, "恢复默认滤镜失败", str(e))
-            return
-        self._load_filter_presets()
-        QMessageBox.information(
-            self, "恢复默认滤镜",
-            f"已恢复 {restored} 个默认滤镜。\n已存在的同名文件保持原样，未被覆盖。"
-        )
-
-    def _open_luts_folder(self):
-        """打开（必要时先创建）用户 LUT 文件夹。"""
-        try:
-            os.makedirs(self._user_luts_dir, exist_ok=True)
-        except Exception as e:
-            QMessageBox.warning(self, "无法创建 LUT 文件夹", f"{self._user_luts_dir}\n\n{e}")
-            return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(self._user_luts_dir))
-        self.statusBar().showMessage(f"LUT 文件夹：{self._user_luts_dir}")
-
-    def _on_refresh_luts(self):
-        """重新扫描用户 LUT 目录，不用重启即可套用改动。"""
-        previous = self._filter_name
-        self._load_filter_presets()
-        count = len(self._luts)
-        if previous and previous not in self._luts:
-            QMessageBox.information(
-                self, "滤镜列表已刷新",
-                f"已加载 {count} 个滤镜预设。\n\n之前使用的「{previous}」文件已不在，滤镜已取消。",
-            )
-        else:
-            self.statusBar().showMessage(f"滤镜列表已刷新：共 {count} 个预设")
-        self._render()
-
-    def _load_filter_presets(self):
-        """只扫描用户 LUT 目录；内置 5 款首次启动时已复制进去。"""
-        user_dir = self._user_luts_dir
-        try:
-            os.makedirs(user_dir, exist_ok=True)
-        except Exception:
-            pass
-        self._seed_builtin_luts()
-
-        keep = self._filter_name
-        try:
-            from engine.lut import load_luts
-            presets = load_luts(user_dir)
-        except Exception as e:
-            presets = []
-            self.statusBar().showMessage(f"滤镜预设加载失败：{e}")
-
-        self._luts = {name: lut for name, lut in presets}
-
-        self._filter_list.blockSignals(True)
-        self._filter_list.clear()
-        for name in self._luts:
-            self._filter_list.addItem(name)
-        if not self._luts:
-            self._filter_list.addItem("（滤镜文件夹里没有 .cube，点「恢复默认」或「打开文件夹」）")
-            self._filter_list.setEnabled(False)
-        else:
-            self._filter_list.setEnabled(True)
-
-        if keep in self._luts:
-            items = self._filter_list.findItems(keep, Qt.MatchExactly)
-            if items:
-                self._filter_list.setCurrentItem(items[0])
-            self._filter_name = keep  # 刷新不改变当前已套用的滤镜
-        else:
-            self._filter_list.setCurrentRow(-1)
-            self._filter_name = None
-            self._filter_strength_slider.blockSignals(True)
-            self._filter_strength_slider.setValue(0)
-            self._filter_strength_slider.blockSignals(False)
-            self._filter_strength_label.setText("强度: 0%")
-        self._filter_list.blockSignals(False)
-
-        # 加载闸门：轴顺序异常的 LUT 仍可选用，但要在界面上明确提示
-        from engine.lut import validate_lut
-        bad = [name for name, lut in self._luts.items() if not validate_lut(lut)[0]]
-        hint = ("内置 5 款来自 spektrafilm（CC BY-SA 4.0），另有 8 款由 AuroraMate 程序化生成；"
-                "全部在用户目录，可直接增删 .cube 后点「刷新」。")
-        if bad:
-            hint += "\n检测到轴顺序可能异常：" + "、".join(bad) + "（建议换用其他滤镜）"
-        self._luts_hint.setText(hint)
-
-    def _get_lut(self, name):
-        if not name:
-            return None
-        return self._luts.get(name)
-
-    def _current_filter(self):
-        if self._filter_name is None:
-            return None
-        return (self._filter_name, self._filter_strength_slider.value())
-
-    def _on_filter_selected(self, current, previous):
-        if current is None or not self._luts:
-            return
-        name = current.text()
-        if name not in self._luts:
-            return
-        self._filter_name = name
-        self._filter_strength_slider.blockSignals(True)
-        self._filter_strength_slider.setValue(10)
-        self._filter_strength_slider.blockSignals(False)
-        self._filter_strength_label.setText("强度: 10%")
-        self._render()
-        self._snapshot(f"滤镜：{name}")
-
-    def _on_filter_pressed(self):
-        self._filter_pressed_value = self._filter_strength_slider.value()
-        self._interacting = True
-
-    def _on_filter_strength_changed(self, value):
-        self._filter_strength_label.setText(f"强度: {value}%")
-        if self._interacting:
-            self._request_render()
-        else:
-            self._render()
-
-    def _on_filter_released(self):
-        self._interacting = False
-        self._render_timer.stop()
-        self._render()
-        value = self._filter_strength_slider.value()
-        if getattr(self, "_filter_pressed_value", value) != value and self._filter_name:
-            self._snapshot(f"滤镜强度：{self._filter_name} {value}%")
-
-    def _clear_filter(self):
-        if self._filter_name is None:
-            return
-        self._filter_list.blockSignals(True)
-        self._filter_list.setCurrentRow(-1)
-        self._filter_list.blockSignals(False)
-        self._filter_name = None
-        self._filter_strength_slider.blockSignals(True)
-        self._filter_strength_slider.setValue(0)
-        self._filter_strength_slider.blockSignals(False)
-        self._filter_strength_label.setText("强度: 0%")
-        self._render()
-        self._snapshot("清除滤镜")
-
-    def _restore_filter(self, value):
-        """从历史恢复滤镜状态（value 是 (名字, 强度) 或 None）。"""
-        self._filter_list.blockSignals(True)
-        self._filter_strength_slider.blockSignals(True)
-        if value is None:
-            self._filter_name = None
-            self._filter_list.setCurrentRow(-1)
-            self._filter_strength_slider.setValue(0)
-            self._filter_strength_label.setText("强度: 0%")
-        else:
-            name, strength = value
-            self._filter_name = name if name in self._luts else None
-            items = self._filter_list.findItems(name, Qt.MatchExactly) if self._filter_name else []
-            if items:
-                self._filter_list.setCurrentItem(items[0])
-            else:
-                self._filter_list.setCurrentRow(-1)
-            self._filter_strength_slider.setValue(int(strength))
-            self._filter_strength_label.setText(f"强度: {int(strength)}%")
-        self._filter_list.blockSignals(False)
-        self._filter_strength_slider.blockSignals(False)
 
     # ---------- 效果（暗角 / 颗粒） ----------
 
@@ -1637,128 +1876,6 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
 
     def _reset_grain(self):
         self._reset_effect_group("g")
-
-    # ---------- 调色配方 ----------
-
-    def _load_preset_list(self, keep=None, reset_selection=False):
-        """扫描用户配方目录，填入下拉框。
-
-        keep 是要保持选中的配方名；reset_selection=True 时回到「选择配方...」。
-        保存/删除后要重置，否则用户改了参数再选同一个配方不会触发信号。
-        """
-        from engine.presets import list_presets
-        if keep is None and not reset_selection:
-            keep = self._preset_choice.currentData()
-        try:
-            self._presets = dict(list_presets(self._user_presets_dir))
-        except OSError:
-            self._presets = {}
-        self._preset_choice.blockSignals(True)
-        self._preset_choice.clear()
-        self._preset_choice.addItem("选择配方...", None)
-        for name in self._presets:
-            self._preset_choice.addItem(name, name)
-        index = self._preset_choice.findData(keep) if keep else 0
-        self._preset_choice.setCurrentIndex(index)
-        self._preset_choice.blockSignals(False)
-        self._delete_preset_button.setEnabled(index > 0)
-
-    def _save_current_preset(self):
-        """把当前全部参数存成配方文件。"""
-        from engine.presets import make_preset, save_preset
-        if self._original_full is None:
-            QMessageBox.information(self, "提示", "请先打开一张照片，再保存配方。")
-            return
-        name, ok = QInputDialog.getText(
-            self, "保存调色配方", "配方名称：", text="我的配方"
-        )
-        if not ok or not name.strip():
-            return
-        name = name.strip()
-        state = self._current_state()
-        payload = make_preset(
-            name, state[:5], state[5:], self._current_local(),
-            self._current_filter(), self._current_raw_params(),
-            hsl=self._current_hsl(), wb_gains=self._wb_gains,
-            effects=self._current_effects(), extra=self._current_extra(),
-        )
-        try:
-            path = save_preset(payload, self._user_presets_dir)
-        except OSError as e:
-            QMessageBox.warning(self, "保存失败", f"无法写入配方：\n{e}")
-            return
-        self._load_preset_list(reset_selection=True)
-        self.statusBar().showMessage(f"配方已保存：{path}（在下拉框里选它即可套用）")
-
-    def _delete_current_preset(self):
-        from engine.presets import delete_preset
-        name = self._preset_choice.currentData()
-        if not name:
-            return
-        answer = QMessageBox.question(
-            self, "删除配方", f"确定删除配方「{name}」？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
-        )
-        if answer != QMessageBox.Yes:
-            return
-        if delete_preset(name, self._user_presets_dir):
-            self._load_preset_list(reset_selection=True)
-            self.statusBar().showMessage(f"已删除配方：{name}")
-        else:
-            QMessageBox.warning(self, "删除失败", "文件不存在或无法删除。")
-
-    def _on_preset_choice_changed(self, _index):
-        name = self._preset_choice.currentData()
-        self._delete_preset_button.setEnabled(bool(name))
-        if name:
-            self._apply_preset(name)
-
-    def _apply_preset(self, name):
-        """把配方套到当前照片；记入历史，可撤销。"""
-        from engine.presets import load_preset
-        path = self._presets.get(name)
-        if not path:
-            return
-        try:
-            preset = load_preset(path)
-        except ValueError as e:
-            QMessageBox.warning(self, "配方读取失败", str(e))
-            return
-
-        state = preset["adjust"] + preset["tones"]
-        for (_n, key, _lo, _hi), value in zip(ADJUSTMENTS, state[:5]):
-            slider = self._sliders[key]
-            slider.blockSignals(True)
-            slider.setValue(value)
-            slider.blockSignals(False)
-            self._labels[key].setText(str(value))
-        self._update_temperature_label()
-        self._histogram.set_tones(*state[5:])
-        self._restore_local(preset["local"])
-        self._restore_hsl(preset["hsl"])
-        self._restore_wb_gains(preset["wb_gains"])
-        self._restore_effects(preset["effects"])
-        self._restore_extra(preset.get("extra"))
-        self._restore_filter(preset["filter"])
-
-        raw = preset["raw"]
-        if raw is not None:
-            from engine.raw import RawParams
-            params = RawParams(**raw)
-            self._set_raw_controls(params)
-            if self._raw_path:
-                self._raw_params = params
-                self._reprocess_raw(quick=False)
-            else:
-                self.statusBar().showMessage(
-                    "配方里的 RAW 参数已载入控件（当前不是 RAW，暂不生效）"
-                )
-
-        self._local_drag_start = None
-        self._hsl_drag_start = None
-        self._render()
-        self._snapshot(f"套用配方：{name}", force=True)
-        self.statusBar().showMessage(f"已套用配方：{name}（可 Ctrl+Z 撤销）")
 
     # ---------- 历史跳转 ----------
 
@@ -1880,13 +1997,20 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
                 int(box[2] * fw / pw), int(box[3] * fh / ph),
             )
             new_full = apply_crop(self._original_full, full_box)
-            # 蒙版同步裁剪
-            new_mask = crop_mask(self._canvas.mask(), box)
+            # 所有蒙版层同步裁剪
+            if self._mask_layers:
+                for layer in self._mask_layers:
+                    if layer.mask is not None:
+                        layer.mask = crop_mask(layer.mask, box)
+                active = self._active_mask_layer()
+                self._canvas.set_mask(active.mask if active is not None else None)
+                self._refresh_mask_list()
+            else:
+                self._canvas.set_mask(crop_mask(self._canvas.mask(), box))
 
             self._original_full = new_full
             self._original = new_preview
             self._original_fast = new_fast
-            self._canvas.set_mask(new_mask)
             self._ai_points = []  # 裁剪后旧点坐标失效
         except Exception as e:
             QMessageBox.warning(self, "裁剪失败", f"无法完成裁剪：\n{e}")
@@ -1895,201 +2019,38 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         # 退出裁剪模式，记一步历史（含新图像引用）
         self._crop_button.setChecked(False)
         self._canvas.stop_crop()
+        self._view_reset_pending = True  # 裁剪改变画面尺寸，回到适应窗口
         self._snapshot(f"裁剪 → {new_full.width}×{new_full.height}", force=True)
         self._render()
         self.statusBar().showMessage(
             f"已裁剪：{new_full.width} × {new_full.height} 像素（可 Ctrl+Z 撤销）"
         )
 
-    # ---------- RAW 处理 ----------
-
-    def _open_raw(self, path):
-        """打开 RAW：按默认参数解码，参数随后在「调整」页里实时改。"""
-        try:
-            from engine import raw as rawmod
-        except ImportError as e:
-            QMessageBox.warning(self, "无法读取 RAW", f"缺少 rawpy 依赖：\n{e}")
-            return False
-        try:
-            info = rawmod.probe(path)
-        except Exception as e:
-            QMessageBox.warning(self, "无法读取 RAW", f"这张 RAW 无法解码：\n{e}")
-            return False
-
-        params = rawmod.RawParams()  # 默认参数，打开后再用调整页细调
-        if not self._decode_raw(path, params):
-            return False
-        self._raw_path = path
-        self._raw_params = params
-        self._raw_info = str(info)
-        self._raw_action.setEnabled(True)
-        return True
-
-    def _update_raw_labels(self):
-        """把 RAW 滑块的整数值显示成带单位的文本。"""
-        self._raw_labels["exposure"].setText(
-            f"{self._raw_sliders['exposure'].value() / 10:+.1f} EV")
-        self._raw_labels["highlight_recover"].setText(
-            f"{self._raw_sliders['highlight_recover'].value()}%")
-        self._raw_labels["tone_strength"].setText(
-            f"{self._raw_sliders['tone_strength'].value()}%")
-
-    def _set_raw_controls(self, params):
-        """把一组 RawParams 写回调整页控件（不触发重解码）。"""
-        from engine.raw import RawParams, WB_MODES
-        p = params or RawParams()
-        idx = WB_MODES.index(p.white_balance) if p.white_balance in WB_MODES else 0
-        self._raw_wb_combo.blockSignals(True)
-        self._raw_wb_combo.setCurrentIndex(idx)
-        self._raw_wb_combo.blockSignals(False)
-        values = {
-            "exposure": int(round(p.exposure * 10)),
-            "highlight_recover": int(round(p.highlight_recover * 100)),
-            "tone_strength": int(round(p.tone_strength * 100)),
-        }
-        for key, value in values.items():
-            slider = self._raw_sliders[key]
-            slider.blockSignals(True)
-            slider.setValue(value)
-            slider.blockSignals(False)
-        self._update_raw_labels()
-
-    def _current_raw_params(self):
-        """从调整页控件读出当前 RAW 参数；非 RAW 返回 None。"""
-        if not self._raw_path:
-            return None
-        from engine.raw import RawParams
-        return RawParams(
-            white_balance=self._raw_wb_combo.currentData(),
-            exposure=self._raw_sliders["exposure"].value() / 10.0,
-            highlight_recover=self._raw_sliders["highlight_recover"].value() / 100.0,
-            tone_strength=self._raw_sliders["tone_strength"].value() / 100.0,
-        )
-
-    @staticmethod
-    def _raw_equal(a, b):
-        if a is None or b is None:
-            return a is b
-        return (a.white_balance == b.white_balance and a.exposure == b.exposure
-                and a.highlight_recover == b.highlight_recover
-                and a.tone_strength == b.tone_strength)
-
-    @staticmethod
-    def _describe_raw_change(old, new):
-        from engine.raw import WB_LABELS
-        parts = []
-        if old.white_balance != new.white_balance:
-            parts.append(
-                f"白平衡 {WB_LABELS[old.white_balance]}→{WB_LABELS[new.white_balance]}"
-            )
-        if old.exposure != new.exposure:
-            parts.append(f"曝光 {new.exposure - old.exposure:+.1f} EV")
-        if old.highlight_recover != new.highlight_recover:
-            parts.append(f"高光 {(new.highlight_recover - old.highlight_recover) * 100:+.0f}%")
-        if old.tone_strength != new.tone_strength:
-            parts.append(f"胶片曲线 {(new.tone_strength - old.tone_strength) * 100:+.0f}%")
-        return "RAW：" + ("，".join(parts) if parts else "参数调整")
-
-    def _reprocess_raw(self, quick=False):
-        """按调整页当前参数重新解码 RAW。quick=True 用半尺寸做拖动预览。"""
-        if not self._raw_path:
-            return
-        params = self._current_raw_params()
-        self.statusBar().showMessage(
-            "RAW 预览更新中..." if quick else "正在按新参数解码 RAW...")
-        QApplication.processEvents()
-        try:
-            from engine.raw import load_raw
-            if quick:
-                from PIL import Image as PILImage
-                preview = load_raw(self._raw_path, params, half_size=True)
-                preview = preview.resize(self._original.size, PILImage.BILINEAR)
-                self._original = preview
-                self._original_fast = make_preview(preview, max_edge=700)
-            else:
-                self._original_full = load_raw(self._raw_path, params)
-                self._original = make_preview(self._original_full)
-                self._original_fast = make_preview(self._original_full, max_edge=700)
-            self._ai_image_id = None  # 图像内容变了，下次 AI 选区重新 set_image
-            self._render()
-        except Exception as e:
-            QMessageBox.warning(self, "RAW 重新解码失败", str(e))
-            self.statusBar().showMessage(f"RAW 重新解码失败：{e}")
-
-    def _on_raw_wb_changed(self, *_):
-        if not self._raw_path:
-            return
-        old = self._raw_params
-        self._reprocess_raw(quick=False)
-        self._raw_params = self._current_raw_params()
-        self._snapshot(self._describe_raw_change(old, self._raw_params))
-
-    def _on_raw_slider_pressed(self):
-        self._raw_drag_start = self._current_raw_params()
-        self._interacting = True
-
-    def _on_raw_slider_changed(self, _value):
-        self._update_raw_labels()
-        if not self._raw_path:
-            return
-        if self._raw_drag_start is not None:
-            self._raw_timer.start()  # 鼠标拖动：250ms 后做半尺寸预览
-            return
-        # 键盘方向键改值没有 pressed/released 信号，直接全尺寸重解码并记历史
-        old = self._raw_params
-        self._reprocess_raw(quick=False)
-        self._raw_params = self._current_raw_params()
-        self._snapshot(self._describe_raw_change(old, self._raw_params))
-
-    def _on_raw_slider_released(self):
-        self._raw_timer.stop()
-        self._interacting = False
-        old = self._raw_drag_start
-        self._raw_drag_start = None
-        if not self._raw_path or old is None:
-            return
-        self._reprocess_raw(quick=False)
-        current = self._current_raw_params()
-        self._raw_params = current
-        self._snapshot(self._describe_raw_change(old, current))
-
-    def _decode_raw(self, path, params):
-        """按给定参数解码 RAW，成功后替换当前图像。"""
-        from engine.raw import load_raw
-        self.statusBar().showMessage("正在解码 RAW（16-bit 线性处理）...")
-        QApplication.processEvents()
-        try:
-            self._original_full = load_raw(path, params)
-        except Exception as e:
-            QMessageBox.warning(self, "RAW 解码失败", str(e))
-            return False
-        return True
-
-    def _goto_raw_adjustments(self):
-        """菜单入口：直接切到调整页的 RAW 参数区，不再弹对话框。"""
-        if not self._raw_path:
-            QMessageBox.information(self, "提示", "当前打开的不是 RAW 文件。")
-            return
-        self._tabs.setCurrentIndex(0)
-        self._raw_group.setFocus()
-        self.statusBar().showMessage(f"RAW 参数已在调整页顶部：{self._raw_info}")
-
     # ---------- 文件与渲染 ----------
 
-    def _open_image(self):
+    def _open_image(self, start_dir: str | None = None):
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开照片", "",
-            "照片和 RAW (*.png *.jpg *.jpeg *.bmp *.webp *.dng *.nef *.cr2 *.cr3 "
-            "*.arw *.raf *.rw2 *.orf *.pef);;所有文件 (*)"
+            self, "打开照片", start_dir if start_dir is not None else get_last_dir(),
+            OPEN_FILE_FILTER,
         )
         if not path:
             return
+        self._load_image_path(path)
+
+    def _load_image_path(self, path: str) -> bool:
+        """按路径打开普通图片或 RAW，成功返回 True，并记录最近文件/上次目录。"""
+        path = os.path.abspath(path)
         try:
             from engine.raw import is_raw
             self._source_path = path
             if is_raw(path):
+                self._raw_path = None
+                self._raw_params = None
+                self._raw_info = None
+                self._raw_action.setEnabled(False)
+                self._raw_group.setVisible(False)
                 if not self._open_raw(path):
-                    return  # RAW 解码失败
+                    return False  # RAW 解码失败
                 self._raw_group.setVisible(True)
                 self._set_raw_controls(self._raw_params)
             else:
@@ -2100,8 +2061,9 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
                 self._raw_group.setVisible(False)
                 self._original_full = load_rgb(path)
         except Exception as e:
+            log.exception("打开图片失败：%s", path)
             QMessageBox.warning(self, "打开失败", f"无法打开这张图片：\n{e}")
-            return
+            return False
 
         # 大图用预览图编辑，避免每次调整都在全分辨率上运算导致卡顿/闪退
         self._original = make_preview(self._original_full)
@@ -2113,22 +2075,24 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._reset_sliders()
         self._local_drag_start = None
         self._hsl_drag_start = None
-        self._canvas.set_mask(None)
-        self._ai_points = []
+        self._clear_all_masks()
+        self._mask_name_counter = 0
         self._ai_image_id = None
         self._history = [HistoryStep(
             ZERO_STATE, ZERO_LOCAL, None, "原始状态",
             self._current_image_ref(), None, self._current_raw_params(),
-            ZERO_HSL, None,
+            ZERO_HSL, None, None, None, [], -1,
         )]
         self._history_index = 0
+        self._dirty = False
+        self._view_reset_pending = True  # 打开新图回到适应窗口
         self._update_history_actions()
         self._refresh_history_list()
         self._render()
         self._refresh_ai_controls()
         fw, fh = self._original_full.size
         pw, ph = self._original.size
-        self.setWindowTitle(f"AuroraMate - {path.split('/')[-1]}")
+        self.setWindowTitle(f"AuroraMate - {os.path.basename(path)}")
         source = f"RAW（{self._raw_info}）" if getattr(self, "_raw_info", None) else "已打开"
         if is_preview:
             self.statusBar().showMessage(
@@ -2136,104 +2100,10 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
             )
         else:
             self.statusBar().showMessage(f"{source}：{fw} × {fh} 像素")
-
-    def _ask_export_options(self, path):
-        """导出选项对话框。返回 (quality, keep_exif, max_edge) 或 None（取消）。"""
-        is_jpeg = path.lower().endswith((".jpg", ".jpeg"))
-        dlg = QDialog(self)
-        dlg.setWindowTitle("导出设置")
-        dlg.setMinimumWidth(320)
-        form = QFormLayout(dlg)
-
-        # JPEG 质量：只对 JPEG 有意义
-        quality_row = QHBoxLayout()
-        quality_slider = AdjustSlider(Qt.Horizontal)
-        quality_slider.setRange(50, 95)
-        quality_slider.setValue(90)
-        quality_label = QLabel("90")
-        quality_slider.valueChanged.connect(lambda v: quality_label.setText(str(v)))
-        quality_row.addWidget(quality_slider)
-        quality_row.addWidget(quality_label)
-        form.addRow("JPEG 质量", quality_row)
-        if not is_jpeg:
-            quality_slider.setEnabled(False)
-            quality_label.setEnabled(False)
-
-        # 保留 EXIF
-        keep_exif = QCheckBox("保留拍摄信息（EXIF）")
-        keep_exif.setChecked(True)
-        keep_exif.setEnabled(bool(self._source_path))
-        form.addRow("", keep_exif)
-
-        # 长边限制
-        max_edge = QSpinBox()
-        max_edge.setRange(0, 20000)
-        max_edge.setValue(0)
-        max_edge.setSpecialValueText("不缩放（原尺寸）")
-        max_edge.setSuffix(" px")
-        form.addRow("长边不超过", max_edge)
-
-        hint = QLabel("原图按原始尺寸重算，预览编辑不会损失画质。")
-        hint.setWordWrap(True)
-        hint.setStyleSheet("color: #888;")
-        form.addRow(hint)
-
-        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dlg.accept)
-        buttons.rejected.connect(dlg.reject)
-        form.addRow(buttons)
-
-        if dlg.exec() != QDialog.Accepted:
-            return None
-        return (quality_slider.value(), keep_exif.isChecked(), max_edge.value())
-
-    def _full_mask_for(self, base):
-        """把预览尺寸的蒙版放大到给定图的尺寸；没有蒙版返回 None。"""
-        mask = self._canvas.mask()
-        if mask is None:
-            return None
-        from PIL import Image as PILImage
-        fw, fh = base.size
-        mask_img = PILImage.fromarray(
-            (np.clip(mask, 0, 1) * 255).astype(np.uint8), "L"
-        ).resize((fw, fh), PILImage.BILINEAR)
-        return np.asarray(mask_img).astype(np.float32) / 255.0
-
-    def _export_one(self, full_image, path, quality=90, keep_exif=False,
-                    max_edge=0, exif=None, mask=None):
-        """把当前调整套用到一张全分辨率图并导出。单张/批量共用。"""
-        full_result = self._apply_adjustments(full_image, mask)
-        save_image(full_result, path, quality=quality,
-                   exif=exif if keep_exif else b"", max_edge=max_edge)
-
-    def _save_image(self):
-        if self._original_full is None:
-            QMessageBox.information(self, "提示", "请先打开一张照片。")
-            return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "另存为", "", "JPEG 图片 (*.jpg);;PNG 图片 (*.png)"
-        )
-        if not path:
-            return
-        options = self._ask_export_options(path)
-        if options is None:
-            return
-        quality, keep_exif, max_edge = options
-        try:
-            self.statusBar().showMessage("正在按原始尺寸输出，请稍候...")
-            QApplication.processEvents()
-            exif = read_exif(self._source_path) if (self._source_path and keep_exif) else b""
-            self._export_one(
-                self._original_full, path, quality, keep_exif, max_edge, exif,
-                self._full_mask_for(self._original_full),
-            )
-        except Exception as e:
-            QMessageBox.warning(self, "保存失败", f"无法保存：\n{e}")
-            return
-        fw, fh = self._original_full.size
-        self.statusBar().showMessage(f"已导出到：{path}（原图 {fw} × {fh}）")
-        # 导出也记为一步历史（图像状态未变，用 force 强制记录这条动作）
-        self._snapshot(f"导出到 {path}", force=True)
+        set_last_dir(path)
+        add_recent_file(path)
+        self._refresh_recent_menu()
+        return True
 
     def _reset_sliders(self):
         for slider in self._sliders.values():
@@ -2243,7 +2113,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         for label in self._labels.values():
             label.setText("0")
         self._update_temperature_label()
-        self._histogram.set_tones(0, 0, 0)
+        self._histogram.set_tones(0, 0, 0, 0, 0)
         self._restore_local(ZERO_LOCAL)
         self._restore_hsl(ZERO_HSL)
         self._restore_wb_gains(None)
@@ -2256,8 +2126,8 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         self._reset_sliders()
         self._local_drag_start = None
         self._hsl_drag_start = None
-        self._canvas.set_mask(None)
-        self._ai_points = []
+        self._clear_all_masks()
+        self._mask_name_counter = 0
         if self._raw_path:
             from engine.raw import RawParams
             params = RawParams()
@@ -2272,7 +2142,7 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         if self._original is None:
             return
         self._comparing = True
-        self._canvas.set_image(self._original)
+        self._canvas.set_image(self._original, preserve_view=True)
         self._histogram.set_image(self._original)
         self.statusBar().showMessage("正在查看原图（松开按钮恢复）")
 
@@ -2310,122 +2180,76 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         else:
             self._render()          # 代码设值（重置/撤销）：直接高清
 
-    def _batch_export(self):
-        """批量导出：把当前调整参数套用到一个文件夹里的所有照片。"""
-        if self._original_full is None:
-            QMessageBox.information(self, "提示", "请先打开一张照片并设置好调整参数。")
-            return
-        src_dir = QFileDialog.getExistingDirectory(self, "选择要处理的照片文件夹")
-        if not src_dir:
-            return
-        out_dir = QFileDialog.getExistingDirectory(self, "选择导出到哪个文件夹")
-        if not out_dir:
-            return
-        if os.path.abspath(src_dir) == os.path.abspath(out_dir):
-            QMessageBox.warning(self, "提示", "输出文件夹不能和源文件夹相同，避免覆盖原图。")
-            return
+    def _current_render_params(self):
+        """收集当前全部调整参数的纯数据快照，供纯函数管线/后台线程使用。"""
+        state = self._current_state()
+        return {
+            "adjust": list(state[:5]),
+            "tones": list(state[5:]),
+            "local": list(self._current_local()),
+            "filter": self._current_filter(),
+            "hsl": list(self._current_hsl()),
+            "wb_gains": None if self._wb_gains is None else list(self._wb_gains),
+            "effects": list(self._current_effects()),
+            "extra": self._current_extra(),
+        }
 
-        # 导出选项（沿用单张的对话框，长边限制同样生效）
-        dummy = os.path.join(out_dir, "batch.jpg")
-        options = self._ask_export_options(dummy)
-        if options is None:
-            return
-        quality, keep_exif, max_edge = options
+    @staticmethod
+    def _resize_mask(mask, size):
+        """把蒙版数组缩放到给定 (宽, 高)；尺寸相同直接返回原数组。"""
+        if mask is None:
+            return None
+        w, h = int(size[0]), int(size[1])
+        if mask.shape == (h, w):
+            return mask
+        from PIL import Image as PILImage
+        mask_img = PILImage.fromarray(
+            (np.clip(mask, 0, 1) * 255).astype(np.uint8), "L"
+        ).resize((w, h), PILImage.BILINEAR)
+        return np.asarray(mask_img).astype(np.float32) / 255.0
 
-        exts = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff")
-        files = [
-            os.path.join(src_dir, f) for f in sorted(os.listdir(src_dir))
-            if f.lower().endswith(exts)
-        ]
-        if not files:
-            QMessageBox.information(self, "批量导出", "这个文件夹里没有找到可处理的图片。")
-            return
+    def _active_mask_array(self):
+        """当前蒙版层的数组；没有层时兼容直接写在画布上的单蒙版。"""
+        layer = self._active_mask_layer()
+        if layer is not None:
+            return layer.mask
+        if not self._mask_layers:
+            return self._canvas.mask()
+        return None
 
-        progress = QProgressDialog("正在批量导出...", "取消", 0, len(files), self)
-        progress.setWindowTitle("批量导出")
-        progress.setWindowModality(Qt.WindowModal)
-        progress.show()
+    def _collect_mask_layers(self, size=None, only_adjusted=True):
+        """收集要参与渲染/导出的 [(蒙版数组, 局部参数), ...]，必要时缩放到 size。"""
+        entries = []
+        if not self._mask_layers:
+            canvas_mask = self._canvas.mask()
+            local = self._current_local()
+            if canvas_mask is not None and (not only_adjusted or any(local)):
+                m = self._resize_mask(canvas_mask, size) if size else canvas_mask
+                entries.append((m, tuple(local)))
+            return entries
+        for layer in self._mask_layers:
+            if not layer.visible or layer.mask is None:
+                continue
+            if only_adjusted and not any(int(v) for v in layer.local):
+                continue
+            m = self._resize_mask(layer.mask, size) if size else layer.mask
+            entries.append((m, tuple(int(v) for v in layer.local)))
+        return entries
 
-        ok_count = 0
-        fail_list = []
-        for i, src in enumerate(files):
-            progress.setValue(i)
-            QApplication.processEvents()
-            if progress.wasCanceled():
-                break
-            name = os.path.basename(src)
-            stem, ext = os.path.splitext(name)
-            dst = os.path.join(out_dir, f"{stem}_aurora{ext.lower()}")
-            try:
-                img = load_rgb(src)
-                exif = read_exif(src) if keep_exif else b""
-                # 批量不套用蒙版：蒙版绑定具体照片，套到别的图上无意义
-                self._export_one(img, dst, quality, keep_exif, max_edge, exif, mask=None)
-                ok_count += 1
-            except Exception as e:
-                fail_list.append(f"{name}: {e}")
+    def _full_mask_layers_for(self, base):
+        """把全部可见蒙版的数组放大到全分辨率图尺寸，供单张导出/超分共用。"""
+        return self._collect_mask_layers(base.size)
 
-        progress.setValue(len(files))
-        msg = f"批量导出完成：成功 {ok_count} 张，失败 {len(fail_list)} 张。"
-        if fail_list:
-            msg += "\n\n失败明细：\n" + "\n".join(fail_list[:10])
-            if len(fail_list) > 10:
-                msg += f"\n……还有 {len(fail_list) - 10} 个"
-        QMessageBox.information(self, "批量导出", msg)
-        self.statusBar().showMessage(msg.splitlines()[0])
-
-    def _apply_adjustments(self, base, mask):
+    def _apply_adjustments(self, base, mask=None, mask_layers=None):
         """把当前的调整参数应用到给定图像，返回调整后的图。
 
         base 可以是预览图，也可以是全分辨率原图——预览和保存共用同一套参数。
-        mask 需与 base 尺寸一致。
+        mask 需与 base 尺寸一致；mask_layers 为多蒙版层的 [(数组, 局部参数)]。
         """
-        # 白平衡先做：在偏色被纠正后的画面上再调色，结果更符合直觉
-        if self._wb_gains is not None:
-            result = apply_white_balance(base, self._wb_gains)
-        else:
-            result = base
-
-        result = self._apply_extra_before(result)
-        result = adjust_brightness(result, self._sliders["brightness"].value())
-        result = adjust_contrast(result, self._sliders["contrast"].value())
-        result = adjust_saturation(result, self._sliders["saturation"].value())
-        result = adjust_temperature(result, self._sliders["temperature"].value())
-        result = adjust_sharpness(result, self._sliders["sharpness"].value())
-        shadows, midtones, highlights = self._histogram.tones()
-        result = adjust_tones(result, shadows, midtones, highlights)
-
-        # HSL 在全局色调之后、胶片滤镜之前，避免滤镜把目标色相挪走
-        hsl = self._current_hsl()
-        if any(hsl):
-            result = adjust_hsl(result, hsl)
-
-        result = self._apply_extra_after(result)
-
-        # 滤镜：在全局调整之后、局部蒙版之前套用
-        lut = self._get_lut(self._filter_name)
-        if lut is not None and self._filter_strength_slider.value() > 0:
-            from engine.lut import apply_lut_to_image
-            result = apply_lut_to_image(
-                result, lut, self._filter_strength_slider.value() / 100.0
-            )
-
-        # 效果：暗角 → 颗粒，放在 LUT 之后、局部蒙版之前
-        effects = self._current_effects()
-        if effects[0] > 0:
-            result = apply_vignette_to_image(result, effects[0], effects[1], effects[2])
-        if effects[3] > 0:
-            result = apply_grain_to_image(result, effects[3], effects[4], effects[5])
-
-        local = self._current_local()
-        if mask is not None and any(local):
-            # 在全局调整结果上再叠加局部调整，然后只把蒙版区域替换进去
-            locally_adjusted = result
-            for (_name, key, _low, _high), value in zip(ADJUSTMENTS, local):
-                if value:
-                    locally_adjusted = ADJUST_FUNCS[key](locally_adjusted, value)
-            result = apply_mask(result, locally_adjusted, mask)
-        return result
+        params = self._current_render_params()
+        filt = params.get("filter")
+        lut = self._get_lut(filt[0]) if filt else None
+        return apply_pipeline(base, params, lut=lut, mask=mask, mask_layers=mask_layers)
 
     def _request_render(self):
         """拖动中请求重绘：用定时器合并连续请求，避免每格都渲染。"""
@@ -2440,23 +2264,344 @@ class MainWindow(ExtraPanelMixin, AIPanelMixin, QMainWindow):
         if base is None:
             base = self._original
 
-        mask = self._canvas.mask()
-        # 低清图的蒙版要按比例缩小，尺寸才匹配
-        if self._interacting and mask is not None and base.size != self._original.size:
-            from PIL import Image as PILImage
-            mask_img = PILImage.fromarray((np.clip(mask, 0, 1) * 255).astype(np.uint8), "L")
-            mask_img = mask_img.resize(base.size, PILImage.BILINEAR)
-            mask = np.asarray(mask_img).astype(np.float32) / 255.0
-
-        self._current = self._apply_adjustments(base, mask)
+        # 多蒙版：每层按自己的局部参数混合，低清图时按比例缩放各层蒙版
+        mask_layers = self._collect_mask_layers(base.size)
+        self._current = self._apply_adjustments(base, mask_layers=mask_layers)
         self._sync_curve_histogram()
         # 换图/裁剪/RAW 重解码后，对比滑杆左侧的原图也要跟着换
         if self._split_button.isChecked() and self._split_compare_ref is not self._original:
             self._canvas.set_compare_image(self._original)
             self._split_compare_ref = self._original
         if not self._comparing:
-            self._canvas.set_image(self._current)
+            preserve = not getattr(self, "_view_reset_pending", False)
+            self._view_reset_pending = False
+            self._canvas.set_image(self._current, preserve_view=preserve)
             self._histogram.set_image(self._current)
 
+    def _open_log_folder(self):
+        """打开本地日志目录（帮助菜单）。"""
+        directory = log_dir()
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "打开日志文件夹", f"无法创建日志目录：\n{e}")
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(directory))
+        self.statusBar().showMessage(f"日志目录：{directory}（auroramate.log）")
+
+    def _check_updates(self):
+        """后台检查 GitHub Releases 是否有新版本。"""
+        if getattr(self, "_update_worker", None) is not None:
+            return
+        worker = UpdateCheckWorker(self)
+        worker.checked.connect(self._on_update_checked)
+        self._update_worker = worker
+        self.statusBar().showMessage("正在检查更新...")
+        worker.start()
+
+    def _on_update_checked(self, tag, url, error):
+        worker = getattr(self, "_update_worker", None)
+        self._update_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if error or not tag:
+            detail = error or "没有获取到版本信息"
+            self.statusBar().showMessage("检查更新失败。")
+            QMessageBox.warning(
+                self, "检查更新",
+                f"检查更新失败：{detail}\n\n"
+                f"可以稍后重试，或手动前往 {RELEASES_PAGE} 查看最新版本。",
+            )
+            return
+        current = app_version()
+        if is_newer(tag, current):
+            answer = QMessageBox.question(
+                self, "检查更新",
+                f"发现新版本 {tag}（当前 v{current}）。\n\n是否打开下载页面？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes,
+            )
+            if answer == QMessageBox.Yes:
+                QDesktopServices.openUrl(QUrl(url or RELEASES_PAGE))
+            self.statusBar().showMessage(f"发现新版本 {tag}")
+        else:
+            self.statusBar().showMessage(f"当前已是最新版本（v{current}）。")
+            QMessageBox.information(
+                self, "检查更新", f"当前已是最新版本（v{current}，远端最新 {tag}）。"
+            )
+
+    def _show_shortcuts(self):
+        QMessageBox.information(
+            self, "快捷键一览",
+            "文件\n"
+            "  Ctrl+O        打开照片\n"
+            "  Ctrl+S        另存为导出\n"
+            "  Ctrl+Q        退出\n\n"
+            "编辑\n"
+            "  Ctrl+Z        撤销\n"
+            "  Ctrl+Y / Ctrl+Shift+Z   重做\n"
+            "  Ctrl+Shift+C  复制当前调整参数\n"
+            "  Ctrl+Shift+V  粘贴调整参数（可撤销）\n\n"
+            "查看\n"
+            "  空格（按住）   临时查看原图\n"
+            "  + / =         放大\n"
+            "  -             缩小\n"
+            "  0             适应窗口\n"
+            "  1             实际大小 1:1\n"
+            "  Ctrl+滚轮      以鼠标位置为中心缩放\n"
+            "  双击画面       切换适应窗口 / 2×\n\n"
+            "帮助\n"
+            "  F1            快捷键一览",
+        )
+
     def _show_about(self):
-        QMessageBox.about(self, "关于 AuroraMate", "AuroraMate v0.1\n一个正在成长中的修图软件。")
+        QMessageBox.about(
+            self, "关于 AuroraMate",
+            f"AuroraMate v{app_version()}\n一个正在成长中的修图软件。",
+        )
+
+    # ---------- 界面偏好、最近文件、拖拽与退出 ----------
+
+    def _default_right_width(self):
+        """按各分页卡片的自然宽度算出右栏默认宽度，刚好容纳全部卡片。"""
+        need = 0
+        for i in range(self._tabs.count()):
+            page = self._tabs.widget(i)
+            if page is None:
+                continue
+            if isinstance(page, QScrollArea):
+                content = page.widget()
+                width = content.sizeHint().width() if content is not None else 0
+                width += 26  # 垂直滚动条 + 边框
+            else:
+                # 普通分页按最小自然宽度算，长说明文字会自动换行
+                width = page.minimumSizeHint().width()
+            need = max(need, width)
+        need += 18  # 右栏布局边距 + 分页边框
+        return max(RIGHT_DEFAULT_MIN, min(RIGHT_MAX_WIDTH, int(need)))
+
+    def _restore_settings(self):
+        """启动时恢复窗口几何、左右栏宽度与上次分页。"""
+        settings = get_settings()
+        geometry = settings.value("window/geometry")
+        if geometry is not None:
+            try:
+                self.restoreGeometry(geometry)
+            except Exception:
+                pass
+        default_right = self._default_right_width()
+        try:
+            layout_version = int(settings.value("ui/layout_version", 1, type=int) or 1)
+        except (TypeError, ValueError):
+            layout_version = 1
+        if layout_version >= LAYOUT_SETTINGS_VERSION:
+            try:
+                right = int(settings.value("ui/right_width", default_right, type=int)
+                            or default_right)
+            except (TypeError, ValueError):
+                right = default_right
+        else:
+            # 旧版本没有记录左栏宽度/右栏默认偏窄，升级后首次启动用新的合适默认值
+            right = default_right
+        right = max(RIGHT_MIN_WIDTH, min(RIGHT_MAX_WIDTH, right))
+        try:
+            left = int(settings.value("ui/left_width", LEFT_DEFAULT_WIDTH, type=int)
+                       or LEFT_DEFAULT_WIDTH)
+        except (TypeError, ValueError):
+            left = LEFT_DEFAULT_WIDTH
+        left = max(LEFT_MIN_WIDTH, min(LEFT_MAX_WIDTH, left))
+        if layout_version < LAYOUT_SETTINGS_VERSION:
+            left = LEFT_DEFAULT_WIDTH
+        self._pending_panel_widths = (left, right)
+        self._apply_panel_widths(left, right)
+        try:
+            tab = int(settings.value("ui/tab_index", 0, type=int) or 0)
+        except (TypeError, ValueError):
+            tab = 0
+        if 0 <= tab < self._tabs.count():
+            self._tabs.setCurrentIndex(tab)
+
+    def _apply_panel_widths(self, left=None, right=None):
+        """把左/右栏设成指定宽度（左 190~360，右 280~560），中间画布占剩余空间。"""
+        total = self._main_splitter.width()
+        if total < 400:
+            total = max(400, self.width() - 12)
+        default_right = self._default_right_width()
+        sizes = self._main_splitter.sizes()
+        if left is None:
+            left = sizes[0] if len(sizes) >= 3 and sizes[0] > 0 else LEFT_DEFAULT_WIDTH
+        if right is None:
+            right = sizes[2] if len(sizes) >= 3 and sizes[2] > 0 else default_right
+        left = max(LEFT_MIN_WIDTH, min(LEFT_MAX_WIDTH, int(left)))
+        right = max(RIGHT_MIN_WIDTH, min(RIGHT_MAX_WIDTH, int(right)))
+        center_min = 160
+        if left + right + center_min > total:
+            excess = left + right + center_min - total
+            shrink_right = min(excess, max(0, right - RIGHT_MIN_WIDTH))
+            right -= shrink_right
+            excess -= shrink_right
+            shrink_left = min(excess, max(0, left - LEFT_MIN_WIDTH))
+            left -= shrink_left
+            excess -= shrink_left
+            if excess > 0:
+                right = max(RIGHT_MIN_WIDTH, right - excess)
+        center = max(1, total - left - right)
+        self._main_splitter.setSizes([left, center, right])
+
+    def _apply_right_width(self, right):
+        """兼容旧接口：只改右栏宽度，左栏保持当前值。"""
+        self._apply_panel_widths(None, right)
+
+    def _apply_left_width(self, left):
+        """只改左栏宽度，右栏保持当前值。"""
+        self._apply_panel_widths(left, None)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # 首次显示后再套一次左右栏宽度：Qt 在 show 过程中会按布局重新分配尺寸
+        if getattr(self, "_pending_panel_widths", None) is not None:
+            QTimer.singleShot(0, self._apply_pending_panel_widths)
+
+    def _apply_pending_panel_widths(self):
+        pending = getattr(self, "_pending_panel_widths", None)
+        if pending is None:
+            return
+        if self._main_splitter.width() < 400:
+            # 布局还没完成，下一轮事件循环再试
+            QTimer.singleShot(0, self._apply_pending_panel_widths)
+            return
+        self._pending_panel_widths = None
+        self._apply_panel_widths(*pending)
+
+    def _save_window_settings(self):
+        settings = get_settings()
+        settings.setValue("window/geometry", self.saveGeometry())
+        sizes = self._main_splitter.sizes()
+        if len(sizes) >= 3:
+            settings.setValue("ui/left_width", int(sizes[0]))
+            settings.setValue("ui/right_width", int(sizes[2]))
+        settings.setValue("ui/layout_version", LAYOUT_SETTINGS_VERSION)
+        settings.setValue("ui/tab_index", int(self._tabs.currentIndex()))
+        settings.sync()
+
+    def _refresh_recent_menu(self):
+        menu = getattr(self, "_recent_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        self._recent = load_recent_files()
+        if not self._recent:
+            empty = QAction("（暂无最近打开）", self)
+            empty.setEnabled(False)
+            menu.addAction(empty)
+            return
+        for path in self._recent:
+            action = QAction(path, self)
+            action.triggered.connect(
+                lambda checked=False, p=path: self._open_recent(p)
+            )
+            menu.addAction(action)
+        menu.addSeparator()
+        clear_action = QAction("清除最近记录", self)
+        clear_action.triggered.connect(self._clear_recent)
+        menu.addAction(clear_action)
+
+    def _open_recent(self, path):
+        if not os.path.isfile(path):
+            QMessageBox.information(self, "最近打开", f"文件不存在或已移动：\n{path}")
+            remove_recent_file(path)
+            self._refresh_recent_menu()
+            return
+        self._load_image_path(path)
+
+    def _clear_recent(self):
+        clear_recent_files()
+        self._refresh_recent_menu()
+        self.statusBar().showMessage("已清除最近打开记录")
+
+    @staticmethod
+    def _dropped_image_path(event):
+        """从拖放事件中取第一个受支持的本地图片路径。"""
+        mime = event.mimeData()
+        if not mime.hasUrls():
+            return None
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = url.toLocalFile()
+            if path.lower().endswith(OPEN_EXTS):
+                return path
+        return None
+
+    def dragEnterEvent(self, event):
+        if self._dropped_image_path(event) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._dropped_image_path(event) is not None:
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        path = self._dropped_image_path(event)
+        if path is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self._load_image_path(path)
+
+    def keyPressEvent(self, event):
+        """按住空格临时查看原图（松开恢复）。"""
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            if self._original is not None and not self._comparing:
+                self._show_original()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event):
+        if event.key() == Qt.Key_Space and not event.isAutoRepeat():
+            if self._comparing:
+                self._show_adjusted()
+                event.accept()
+                return
+        super().keyReleaseEvent(event)
+
+    def _confirm_close(self):
+        """有未导出编辑时询问：另存为并退出 / 不保存退出 / 取消。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("退出 AuroraMate")
+        box.setIcon(QMessageBox.Question)
+        box.setText("当前编辑还没有导出，确定要退出吗？")
+        save_btn = box.addButton("另存为并退出", QMessageBox.AcceptRole)
+        discard_btn = box.addButton("不保存退出", QMessageBox.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(save_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            return "save"
+        if clicked is discard_btn:
+            return "discard"
+        return "cancel"
+
+    def closeEvent(self, event):
+        if getattr(self, "_batch_worker", None) is not None:
+            QMessageBox.information(
+                self, "批量导出", "批量导出还在进行中，请等待完成或先点击取消再关闭。"
+            )
+            event.ignore()
+            return
+        if self._dirty and self.isVisible():
+            choice = self._confirm_close()
+            if choice == "cancel":
+                event.ignore()
+                return
+            if choice == "save" and not self._save_image():
+                event.ignore()
+                return
+        if self.isVisible():
+            self._save_window_settings()
+        event.accept()

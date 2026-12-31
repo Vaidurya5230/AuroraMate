@@ -10,6 +10,7 @@ import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -31,7 +32,7 @@ from engine.extra import (
 )
 from engine.levels import apply_levels
 from engine.preview import make_preview
-from engine.transform import apply_transform
+from engine.transform import apply_transform, flip_mask, rotate_mask
 
 from .adjust_slider import AdjustSlider
 from .curve_widget import CurveWidget
@@ -229,20 +230,23 @@ class ExtraPanelMixin:
         transform_group = QGroupBox("旋转与翻转")
         self._transform_group = transform_group
         transform_layout = QVBoxLayout(transform_group)
-        row1 = QHBoxLayout()
+        # 两行两列排布，避免四个按钮挤在一行把卡片撑宽
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
         self._rotate_left_button = QPushButton("向左 90°")
         self._rotate_right_button = QPushButton("向右 90°")
         self._rotate_180_button = QPushButton("旋转 180°")
         self._flip_h_button = QPushButton("水平翻转")
-        for button, callback in (
+        for index, (button, callback) in enumerate((
             (self._rotate_left_button, lambda: self._on_image_transform(270, False)),
             (self._rotate_right_button, lambda: self._on_image_transform(90, False)),
             (self._rotate_180_button, lambda: self._on_image_transform(180, False)),
             (self._flip_h_button, lambda: self._on_image_transform(0, True)),
-        ):
+        )):
             button.clicked.connect(callback)
-            row1.addWidget(button)
-        transform_layout.addLayout(row1)
+            grid.addWidget(button, index // 2, index % 2)
+        transform_layout.addLayout(grid)
         transform_hint = QLabel("直接改变底图方向，蒙版同步跟着变换，可 Ctrl+Z 撤销。")
         transform_hint.setStyleSheet("color: #888;")
         transform_hint.setWordWrap(True)
@@ -399,13 +403,30 @@ class ExtraPanelMixin:
             self._canvas.stop_crop()
         try:
             # 蒙版跟随预览图尺寸旋转/翻转（全分辨率蒙版无需保存）
-            new_full, new_mask = apply_transform(
-                self._original_full, degrees, flip_h, self._canvas.mask()
-            )
+            new_full, _ = apply_transform(self._original_full, degrees, flip_h)
             self._original_full = new_full
             self._original = make_preview(new_full)
             self._original_fast = make_preview(new_full, max_edge=700)
-            self._canvas.set_mask(new_mask)
+            if self._mask_layers:
+                # 所有蒙版层同步变换，保持各层与画面的位置对应
+                for layer in self._mask_layers:
+                    if layer.mask is None:
+                        continue
+                    m = rotate_mask(layer.mask, degrees)
+                    if flip_h:
+                        m = flip_mask(m)
+                    layer.mask = np.ascontiguousarray(m, dtype=np.float32)
+                active = self._active_mask_layer()
+                self._canvas.set_mask(active.mask if active is not None else None)
+                self._refresh_mask_list()
+            else:
+                # 兼容直接写在画布上的单蒙版
+                mask = self._canvas.mask()
+                if mask is not None:
+                    m = rotate_mask(mask, degrees)
+                    if flip_h:
+                        m = flip_mask(m)
+                    self._canvas.set_mask(np.ascontiguousarray(m, dtype=np.float32))
             self._ai_points = []
             self._ai_image_id = None
             if self._split_compare_ref is not None:

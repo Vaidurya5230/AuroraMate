@@ -12,7 +12,12 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
 from engine.image_io import to_bytes
-from engine.mask import linear_gradient_mask, paint_on_mask, radial_gradient_mask
+from engine.mask import (
+    linear_gradient_mask,
+    paint_on_mask,
+    polygon_mask,
+    radial_gradient_mask,
+)
 
 from .navigator import NavigatorWidget
 
@@ -33,8 +38,9 @@ class PhotoCanvas(QLabel):
     TOOL_LINEAR = "linear"
     TOOL_RADIAL = "radial"
     TOOL_BRUSH = "brush"
+    TOOL_LASSO = "lasso"
     TOOL_AI = "ai"
-    TOOL_ZOOM = "zoom"   # 浏览模式：拖动平移，单击不触发 AI 选区
+    TOOL_ZOOM = "zoom"   # 鼠标模式：拖动平移，单击不触发 AI 选区
 
     # 裁剪框手柄命中区域（图片像素）
     HANDLE = 18
@@ -62,6 +68,7 @@ class PhotoCanvas(QLabel):
         self._dragging = False
         self._drag_start = None
         self._last_point = None
+        self._lasso_points = []  # 套索拖动经过的图片坐标点
 
         # AI 工具：区分「单击选区」和「按住拖动=画笔微调」
         self._ai_press_pos = None   # 按下时的屏幕坐标 (x, y)
@@ -106,6 +113,9 @@ class PhotoCanvas(QLabel):
             self._update_navigator()
 
     def _reposition_navigator(self):
+        # 导航器被主窗口放进左栏后就不再是画布子控件，由布局管理位置
+        if self._navigator.parentWidget() is not self:
+            return
         margin = 12
         x = max(0, self.width() - self._navigator.width() - margin)
         y = max(0, self.height() - self._navigator.height() - margin)
@@ -141,7 +151,13 @@ class PhotoCanvas(QLabel):
 
     # ---------- 显示 ----------
 
-    def set_image(self, image):
+    def set_image(self, image, preserve_view: bool = False):
+        """设置显示的图像。
+
+        preserve_view=True 时保留当前缩放倍率与平移位置（用于调整参数后的
+        原地重绘，避免放大观察细节时一改滑块就弹回适应窗口）；
+        打开新图、裁剪/旋转/扩图等改变画布的操作保持默认 False 回到适应窗口。
+        """
         if image is None:
             self._pixmap = None
             self._image_size = None
@@ -154,9 +170,10 @@ class PhotoCanvas(QLabel):
         qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
         self._pixmap = QPixmap.fromImage(qimage)
         self._navigator.set_image(image)
-        # 换图后回到适应窗口，避免上一张图的放大倍数/平移位置残留
-        self._zoom = 1.0
-        self._offset = (0.0, 0.0)
+        if not preserve_view:
+            # 换图后回到适应窗口，避免上一张图的放大倍数/平移位置残留
+            self._zoom = 1.0
+            self._offset = (0.0, 0.0)
         self._rescale()
         self._refresh_display()
         self.zoomChanged.emit(self._zoom)
@@ -208,11 +225,15 @@ class PhotoCanvas(QLabel):
 
     def set_tool(self, tool):
         self._tool = tool
+        self._lasso_points = []
         if not self._crop_mode:
             if tool == self.TOOL_ZOOM:
                 self.setCursor(Qt.OpenHandCursor)
             else:
                 self.setCursor(Qt.CrossCursor if tool != self.TOOL_NONE else Qt.ArrowCursor)
+
+    def tool(self):
+        return self._tool
 
     def set_brush_size(self, size):
         self._brush_size = size
@@ -292,6 +313,21 @@ class PhotoCanvas(QLabel):
         if self._pixmap is None:
             return
         self._zoom = 1.0
+        self._offset = (0.0, 0.0)
+        self._rescale()
+        self._refresh_display()
+        self.zoomChanged.emit(self._zoom)
+
+    def zoom_actual(self):
+        """放大到 1:1（一个图像像素对应一个屏幕像素）；小图保持适应窗口。"""
+        if self._pixmap is None:
+            return
+        avail = self.size() - QSize(self.PADDING * 2, self.PADDING * 2)
+        if avail.width() < 1 or avail.height() < 1:
+            return
+        fit = self._pixmap.scaled(avail, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        target = self._pixmap.width() / max(1, fit.width())
+        self._zoom = max(1.0, min(self._max_zoom, target))
         self._offset = (0.0, 0.0)
         self._rescale()
         self._refresh_display()
@@ -506,6 +542,17 @@ class PhotoCanvas(QLabel):
                         int(np.ceil(step * msx)) + 1, int(np.ceil(step * msy)) + 1,
                     )
 
+        # 套索拖动中的轮廓预览（虚线闭合路径）
+        if self._lasso_points and len(self._lasso_points) >= 2 and self._image_size:
+            iw, ih = self._image_size
+            sx, sy = dw / max(1, iw), dh / max(1, ih)
+            points = [QPointF(dx + px * sx, dy + py * sy) for px, py in self._lasso_points]
+            painter.setPen(QPen(QColor(255, 255, 255, 230), 2, Qt.DashLine))
+            painter.setBrush(Qt.NoBrush)
+            for i in range(len(points) - 1):
+                painter.drawLine(points[i], points[i + 1])
+            painter.drawLine(points[-1], points[0])
+
         # 裁剪框：外部压暗 + 框线 + 三分线（坐标相对显示图）
         if self._crop_mode and self._crop_box is not None:
             cx, cy, cw, ch = self._crop_box
@@ -557,7 +604,7 @@ class PhotoCanvas(QLabel):
         if event.button() != Qt.LeftButton:
             return
 
-        # 放大浏览模式：拖动只平移画面，绝不进入 AI 选区/画笔/裁剪
+        # 自由缩放模式：拖动只平移画面，绝不进入 AI 选区/画笔/裁剪
         if self._tool == self.TOOL_ZOOM:
             if self._zoom <= 1.001:
                 return
@@ -603,6 +650,8 @@ class PhotoCanvas(QLabel):
         self.maskDragStarted.emit()
         if self._tool == self.TOOL_BRUSH:
             self._paint_at(pos, pos)
+        elif self._tool == self.TOOL_LASSO:
+            self._lasso_points = [pos]
 
     def mouseMoveEvent(self, event):
         if self._image_size is None:
@@ -677,6 +726,16 @@ class PhotoCanvas(QLabel):
 
         if not self._dragging:
             return
+        if self._tool == self.TOOL_LASSO:
+            # 套索：记录拖动轨迹，仅画轮廓预览，松开时一次性填充成蒙版
+            if not self._lasso_points:
+                self._lasso_points = [pos]
+            else:
+                last = self._lasso_points[-1]
+                if abs(pos[0] - last[0]) + abs(pos[1] - last[1]) >= 2:
+                    self._lasso_points.append(pos)
+            self._refresh_display()
+            return
         if self._tool == self.TOOL_BRUSH:
             self._paint_line(self._last_point, pos)
             self._last_point = pos
@@ -721,22 +780,35 @@ class PhotoCanvas(QLabel):
         pos = self._to_image_pos(event.position())
         if pos is None:
             pos = self._last_point
+        if self._tool == self.TOOL_LASSO:
+            if pos is not None and (not self._lasso_points or self._lasso_points[-1] != pos):
+                self._lasso_points.append(pos)
+            if len(self._lasso_points) >= 3:
+                if self._mask is None:
+                    self._mask = np.zeros(
+                        (self._image_size[1], self._image_size[0]), dtype=np.float32
+                    )
+                region = polygon_mask(self._image_size, self._lasso_points, feather=1.0)
+                if self._mask.shape == region.shape:
+                    self._mask = np.maximum(self._mask, region)
+                else:
+                    self._mask = region
+            self._lasso_points = []
+            self._refresh_display()
         self._dragging = False
         self.maskDragFinished.emit()
 
     def wheelEvent(self, event):
-        """Ctrl+滚轮缩放；放大浏览模式下滚轮也可直接缩放。"""
+        """滚轮随时缩放（以鼠标位置为中心）；无需按 Ctrl。"""
         delta = event.angleDelta().y()
-        if delta == 0:
-            return
-        if not (event.modifiers() & Qt.ControlModifier or self._tool == self.TOOL_ZOOM):
+        if delta == 0 or self._pixmap is None:
             event.ignore()
             return
         self.zoom_at(1.15 if delta > 0 else 1.0 / 1.15, event.position())
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        """放大浏览模式下双击：适应窗口 ↔ 2×，快速来回切换。"""
+        """自由缩放模式下双击：适应窗口 ↔ 2×，快速来回切换。"""
         if self._tool == self.TOOL_ZOOM and event.button() == Qt.LeftButton:
             if self._zoom > 1.001:
                 self.reset_zoom()

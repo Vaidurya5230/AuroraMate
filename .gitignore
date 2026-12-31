@@ -8,6 +8,7 @@ build/
 build_*/
 dist/
 dist_*/
+release_tools*/
 *.spec.bak
 *.zip
 
@@ -20,6 +21,8 @@ __pycache__/
 # PyInstaller 中间文件与本地打包配置（保留在本地，不进仓库）
 *.manifest
 *.spec
+# 打包配置本身需要进仓库，CI 才能打包校验
+!AuroraMate.spec
 
 # 本地生成的样张（保留在本地，不进仓库）
 samples/mask_sample.png

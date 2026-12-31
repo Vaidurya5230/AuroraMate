@@ -14,7 +14,7 @@ from PIL import Image
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from engine.histogram import compute_histogram
+from engine.histogram import compute_histogram, smooth_histogram  # noqa: E402
 
 
 class HistogramTest(unittest.TestCase):
@@ -46,6 +46,43 @@ class HistogramTest(unittest.TestCase):
         before = img.tobytes()
         compute_histogram(img)
         self.assertEqual(img.tobytes(), before)
+
+
+class SmoothHistogramTest(unittest.TestCase):
+    """显示层平滑：压掉调色后空洞 bin 造成的梳齿毛刺，不改变原始统计。"""
+
+    def test_shape_preserved_for_1d_and_2d(self):
+        raw = np.zeros(256)
+        raw[100:110] = 50
+        self.assertEqual(smooth_histogram(raw).shape, (256,))
+        rgb = np.stack([raw, raw, raw])
+        out = smooth_histogram(rgb, sigma=3.0)
+        self.assertEqual(out.shape, (3, 256))
+        self.assertTrue(np.all(np.isfinite(out)))
+        self.assertAlmostEqual(float(out.sum()), float(rgb.sum()), delta=rgb.sum() * 0.01)
+
+    def test_comb_spikes_are_smoothed(self):
+        comb = np.zeros(256)
+        comb[::4] = 100.0  # 每隔 4 档出现一个尖峰（调色后常见的梳齿）
+        raw_rough = float(np.abs(np.diff(comb)).sum())
+        smooth = smooth_histogram(comb, sigma=3.0)
+        smooth_rough = float(np.abs(np.diff(smooth)).sum())
+        self.assertLess(smooth_rough, raw_rough * 0.2, "毛刺应被显著抹平")
+        self.assertGreater(float(smooth.min()), 1.0, "空洞 bin 应被邻域填平")
+        self.assertLess(float(smooth.max()), 100.0, "尖峰应被削平")
+
+    def test_zero_sigma_is_copy(self):
+        raw = np.array([0.0, 4.0, 0.0])
+        out = smooth_histogram(raw, sigma=0)
+        self.assertTrue(np.array_equal(out, raw))
+        self.assertIsNot(out, raw)
+
+    def test_original_intact_for_2d(self):
+        raw = np.zeros((3, 256))
+        raw[:, 128] = 10
+        before = raw.copy()
+        smooth_histogram(raw)
+        self.assertTrue(np.array_equal(raw, before))
 
 
 if __name__ == "__main__":

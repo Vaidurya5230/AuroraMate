@@ -13,17 +13,18 @@ from engine.raw import RawParams
 
 class HistoryLabelTest(unittest.TestCase):
     def test_global_changes_use_delta_and_units(self):
-        old = (0, 0, 0, 0, 0, 0, 0, 0)
-        new = (0, 10, -5, 10, 0, 3, -2, 0)
+        old = (0,) * 10
+        new = (0, 10, -5, 10, 0, 3, -2, 0, 5, -4)
         self.assertEqual(
             MainWindow._describe_change(old, new),
-            "对比度 +10%，饱和度 -5%，色温 +650 K，阴影 +3%，中间调 -2%",
+            "对比度 +10%，饱和度 -5%，色温 +650 K，"
+            "黑色 +3%，阴影 -2%，高光 +5%，白色 -4%",
         )
 
     def test_temperature_label_is_kelvin_delta(self):
         # 从 +20 调到 +30：历史应写 +650K，而不是最终值 +30
-        old = (0, 0, 0, 20, 0, 0, 0, 0)
-        new = (0, 0, 0, 30, 0, 0, 0, 0)
+        old = (0, 0, 0, 20, 0, 0, 0, 0, 0, 0)
+        new = (0, 0, 0, 30, 0, 0, 0, 0, 0, 0)
         self.assertEqual(MainWindow._describe_change(old, new), "色温 +650 K")
 
     def test_local_changes_use_delta_and_units(self):

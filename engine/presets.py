@@ -5,7 +5,7 @@
 
 配方包含：
 - adjust: 全局五项（亮度/对比度/饱和度/色温/锐化）
-- tones:  直方图色调三项（阴影/中间调/高光）
+- tones:  五段影调（黑色/阴影/中间调/高光/白色），旧文件里的 3 段会自动迁移
 - hsl:    HSL 八色 × 三项（色相/饱和度/明亮度），共 24 个整数
 - wb_gains: 一键白平衡增益 (R, G, B)，G 以 1 为基准，或 None
 - local:  局部五项（与全局同顺序）
@@ -29,10 +29,11 @@ VERSION = 1
 
 # 每项的合法范围，顺序与 engine.adjust / main_window.ADJUSTMENTS 一致
 ADJUST_LIMITS = ((-255, 255), (-100, 100), (-100, 100), (-100, 100), (-100, 100))
-TONE_LIMITS = ((-100, 100), (-100, 100), (-100, 100))
+TONE_LIMITS = ((-100, 100),) * 5
 HSL_LIMITS = ((-100, 100),) * 24
 GAIN_LIMITS = (0.5, 2.0)
 WB_MODES = ("as_shot", "daylight", "cloudy", "tungsten", "auto")
+DEMOSAIC_MODES = ("ahd", "dcb", "amaze", "vcd", "ppg", "linear")
 # 效果页六项：暗角(强度/范围/柔和度) + 颗粒(强度/大小/色彩程度)
 EFFECT_LIMITS = ((0, 100), (0, 100), (0, 100), (0, 100), (1, 4), (0, 100))
 EFFECT_DEFAULTS = (0, 50, 50, 0, 2, 0)
@@ -116,6 +117,9 @@ def _normalize_raw(value):
     wb = value.get("white_balance", "as_shot")
     if wb not in WB_MODES:
         wb = "as_shot"
+    demosaic = value.get("demosaic", "ahd")
+    if demosaic not in DEMOSAIC_MODES:
+        demosaic = "ahd"
 
     def number(key, default, low, high):
         try:
@@ -129,7 +133,21 @@ def _normalize_raw(value):
         "exposure": number("exposure", 0.0, -3.0, 3.0),
         "highlight_recover": number("highlight_recover", 0.0, 0.0, 1.0),
         "tone_strength": number("tone_strength", 1.0, 0.0, 1.0),
+        "demosaic": demosaic,
     }
+
+
+def _normalize_tones(value):
+    """五段影调；兼容只有 3 项的旧配方（阴影/中间调/高光 → 居中三项）。"""
+    if not isinstance(value, (list, tuple)):
+        return [0] * 5
+    if len(value) == 3:
+        tones = [0] + list(value) + [0]
+    elif len(value) == 5:
+        tones = list(value)
+    else:
+        return [0] * 5
+    return _as_int_list(tones, 5, TONE_LIMITS)
 
 
 def normalize_payload(data: dict) -> dict:
@@ -145,7 +163,7 @@ def normalize_payload(data: dict) -> dict:
         "version": VERSION,
         "name": name,
         "adjust": _as_int_list(data.get("adjust"), 5, ADJUST_LIMITS),
-        "tones": _as_int_list(data.get("tones"), 3, TONE_LIMITS),
+        "tones": _normalize_tones(data.get("tones")),
         "hsl": _as_int_list(data.get("hsl"), 24, HSL_LIMITS),
         "wb_gains": _normalize_wb_gains(data.get("wb_gains")),
         "local": _as_int_list(data.get("local"), 5, ADJUST_LIMITS),
@@ -169,6 +187,7 @@ def make_preset(name, adjust, tones, local, filter_value=None, raw=None,
                 "exposure": getattr(raw, "exposure", 0.0),
                 "highlight_recover": getattr(raw, "highlight_recover", 0.0),
                 "tone_strength": getattr(raw, "tone_strength", 1.0),
+                "demosaic": getattr(raw, "demosaic", "ahd"),
             }
     return normalize_payload({
         "name": name,
@@ -182,6 +201,18 @@ def make_preset(name, adjust, tones, local, filter_value=None, raw=None,
         "extra": extra,
         "raw": raw_dict,
     })
+
+
+def export_preset(preset: dict, path: str) -> str:
+    """把配方写到任意指定路径（导出 JSON 用），返回该路径。"""
+    payload = normalize_payload(preset)
+    directory = os.path.dirname(os.path.abspath(path))
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+    return path
 
 
 def save_preset(preset: dict, directory: str = None) -> str:

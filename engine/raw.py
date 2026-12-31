@@ -33,6 +33,25 @@ WB_LABELS = {
     "auto": "自动",
 }
 
+# 去马赛克算法：rawpy 支持多种 Bayer 插值算法，细节与速度各有取舍
+DEMOSAIC_MODES = ("ahd", "dcb", "amaze", "vcd", "ppg", "linear")
+DEMOSAIC_LABELS = {
+    "ahd": "AHD（默认·均衡）",
+    "dcb": "DCB（细节更好·较慢）",
+    "amaze": "AMaZE（高细节·较慢）",
+    "vcd": "VCD（均衡）",
+    "ppg": "PPG（快速）",
+    "linear": "线性（最快·预览）",
+}
+_DEMOSAIC_ENUM = {
+    "ahd": "AHD",
+    "dcb": "DCB",
+    "amaze": "AMAZE",
+    "vcd": "VCD",
+    "ppg": "PPG",
+    "linear": "LINEAR",
+}
+
 # 常见光源的 RGB 增益（相对 daylight 的乘数，R/G/B），用于线性空间白平衡。
 # 取自色温近似，足够实用；不做 colour-science 那套完整色适应，避免引入重依赖。
 _WB_GAIN = {
@@ -50,6 +69,7 @@ class RawParams:
     exposure: float = 0.0           # 曝光补偿，单位 EV（-3 ~ +3）
     highlight_recover: float = 0.0  # 高光压缩（0~1），越高高光越柔和、越不容易死白
     tone_strength: float = 1.0      # ACES tone mapping 强度（0~1）
+    demosaic: str = "ahd"           # 去马赛克算法：ahd / dcb / amaze / vcd / ppg / linear
 
 
 class RawInfo:
@@ -100,6 +120,21 @@ def probe(path: str) -> Optional[RawInfo]:
         )
 
 
+# ACES2065-1 (AP0, D60) → 线性 sRGB / Rec.709 (D65) 色域转换矩阵
+# （含 Bradford 色适应）。rawpy 以 ACES 宽色域线性输出，若直接做 tone map
+# + sRGB gamma，饱和度和色相会偏离标准 sRGB，因此先转到 sRGB 线性空间。
+_AP0_TO_SRGB = np.array([
+    [2.521686, -1.134130, -0.387300],
+    [-0.276265, 1.372920, -0.096660],
+    [-0.015872, -0.152780, 1.168650],
+], dtype=np.float32)
+
+
+def _ap0_to_srgb(linear: np.ndarray) -> np.ndarray:
+    """把 ACES AP0 线性 RGB 转到线性 sRGB；负值（色域外）截到 0。"""
+    return np.maximum(linear @ _AP0_TO_SRGB.T, 0.0)
+
+
 def _aces_filmic(x: np.ndarray) -> np.ndarray:
     """ACES filmic tone mapping（Narkowicz 近似），输入线性 HDR，输出 0~1。"""
     a, b, c, d, e = 2.51, 0.03, 2.43, 0.59, 0.14
@@ -120,10 +155,11 @@ def load_raw(path: str, params: Optional[RawParams] = None,
     """解码 RAW 为 8-bit sRGB PIL Image。
 
     流程：
-    1. rawpy 以 16-bit 线性 ACES 输出（gamma=(1,1), no_auto_bright）
+    1. rawpy 以 16-bit 线性 ACES（AP0 宽色域）输出（gamma=(1,1), no_auto_bright）
     2. 曝光补偿、白平衡、高光重建在 rawpy 解码阶段完成（线性空间）
-    3. ACES filmic tone mapping 把 HDR 压到 0~1
-    4. sRGB gamma 编码 → uint8
+    3. ACES AP0 → 线性 sRGB 色域转换（否则色彩会偏饱和 / 色相偏移）
+    4. ACES filmic tone mapping 把 HDR 压到 0~1
+    5. sRGB gamma 编码 → uint8
 
     half_size=True 时只解半分辨率，速度约为全尺寸的 1/4，
     供界面拖动参数时做快速预览；最终保存/松手仍用全尺寸。
@@ -134,6 +170,10 @@ def load_raw(path: str, params: Optional[RawParams] = None,
     p = params or RawParams()
     if p.white_balance not in WB_MODES:
         raise ValueError(f"未知白平衡模式：{p.white_balance}")
+    if p.demosaic not in DEMOSAIC_MODES:
+        # 旧配方没有该字段或值非法时回退默认算法，不阻断解码
+        from dataclasses import replace
+        p = replace(p, demosaic="ahd")
 
     # 曝光基准 +1 EV：真实线性数据（Blend 模式）整体偏暗约一档，
     # 这是 LibRaw 未做 auto-scale 时的固有特性。基准 +1 EV 让画面亮度正常，
@@ -151,6 +191,11 @@ def load_raw(path: str, params: Optional[RawParams] = None,
             exp_shift=2.0 ** (BASE_EV + p.exposure),  # 线性空间曝光补偿
             # Blend 输出真实线性 HDR，高光交给后面的 filmic 曲线压回，不会硬切。
             highlight_mode=getattr(rawpy.HighlightMode, "Blend"),
+        )
+        # 去马赛克算法：未知名称回退 AHD，保证老配方/坏数据也能解码
+        alg_name = _DEMOSAIC_ENUM.get(p.demosaic, "AHD")
+        kw["demosaic_algorithm"] = getattr(
+            rawpy.DemosaicAlgorithm, alg_name, rawpy.DemosaicAlgorithm.AHD
         )
         # 非相机/自动白平衡：用查表增益覆盖（rawpy 需要 RGGB 四个数）。
         # 增益在 rawpy 解码阶段已应用，不需要在后面重复乘。
@@ -171,6 +216,9 @@ def load_raw(path: str, params: Optional[RawParams] = None,
         amount = min(1.0, max(0.0, p.highlight_recover)) * 0.6
         over = np.maximum(linear - knee, 0.0)
         linear = linear - over * amount * (over / (over + 0.2))
+
+    # ACES AP0 宽色域 → 线性 sRGB，再做 tone mapping 与 sRGB gamma
+    linear = _ap0_to_srgb(linear)
 
     # ACES filmic tone mapping，强度可混合（0 = 纯线性截断，1 = 完整 filmic）
     toned = _aces_filmic(linear)

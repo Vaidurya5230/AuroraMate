@@ -12,11 +12,13 @@ LaMa 固定 512×512 输入，适合做小幅 / 中幅画布扩展；扩出的�
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 from PIL import Image
 
 from .inpaint_engine import DEFAULT_MODEL_PATH as LAMA_MODEL_PATH
-from .inpaint_engine import Inpainter
+from .inpaint_engine import Inpainter, get_inpainter
 
 DEFAULT_RATIO = 0.2
 RATIO_CHOICES = (0.1, 0.2, 0.3)
@@ -55,7 +57,13 @@ class Outpainter:
 
     def __init__(self, model_path: str | None = None, inpainter=None):
         self.model_path = model_path or LAMA_MODEL_PATH
-        self._inpainter = inpainter if inpainter is not None else Inpainter(self.model_path)
+        if inpainter is not None:
+            self._inpainter = inpainter
+        elif model_path is None or os.path.abspath(model_path) == os.path.abspath(LAMA_MODEL_PATH):
+            # 默认与 AI 消除共用同一个 LaMa 会话，避免重复加载 ~200MB 模型
+            self._inpainter = get_inpainter()
+        else:
+            self._inpainter = Inpainter(self.model_path)
 
     def available(self) -> bool:
         """依赖和模型文件是否齐全，供界面给出友好提示。"""
@@ -117,7 +125,20 @@ class Outpainter:
         return Image.fromarray(out, "RGB")
 
 
+_SHARED_OUTPAINTER = None
+
+
+def get_outpainter(model_path: str | None = None) -> "Outpainter":
+    """返回共享的扩图器实例（内部复用共享 LaMa 会话）。"""
+    global _SHARED_OUTPAINTER
+    if model_path is not None and os.path.abspath(model_path) != os.path.abspath(LAMA_MODEL_PATH):
+        return Outpainter(model_path)
+    if _SHARED_OUTPAINTER is None:
+        _SHARED_OUTPAINTER = Outpainter()
+    return _SHARED_OUTPAINTER
+
+
 def outpaint(image: Image.Image, ratio: float = DEFAULT_RATIO,
              model_path: str | None = None) -> Image.Image:
-    """便捷函数：每次调用创建一个扩图器，适合命令行和一次性任务。"""
-    return Outpainter(model_path).outpaint(image, ratio)
+    """便捷函数：默认复用共享会话；指定其它模型路径时创建一次性实例。"""
+    return get_outpainter(model_path).outpaint(image, ratio)

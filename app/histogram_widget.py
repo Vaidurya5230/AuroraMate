@@ -1,43 +1,47 @@
 """直方图显示控件（app 层）。
 
-用 QPainter 画 RGB 三条曲线；上方可拖拽调整暗部/中间调/亮部。
-横向分三个区：左1/3=阴影、中1/3=中间调、右1/3=高光。
-在某个区按住上下拖动，发出 tonesChanged(shadows, midtones, highlights) 信号。
+用 QPainter 画 RGB 三条曲线；上方可拖拽调整五段影调（黑色/阴影/中间调/高光/白色）。
+横向等分为五个区：左→右依次是黑色、阴影、中间调、高光、白色。
+在某个区按住上下拖动，发出 tonesChanged(black, shadows, midtones, highlights, white) 信号。
 """
 
 import numpy as np
 from PySide6.QtCore import Qt, QPointF, Signal
-from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
-from engine.histogram import compute_histogram
+from engine.histogram import compute_histogram, smooth_histogram
 
 
 class HistogramWidget(QWidget):
     # 拖拽过程中的实时数值；一次拖拽开始/结束用于界定一条历史
-    tonesChanged = Signal(int, int, int)
+    tonesChanged = Signal(int, int, int, int, int)
     dragStarted = Signal()
     dragFinished = Signal()
 
-    ZONE_NAMES = ("阴影", "中间调", "高光")
+    ZONE_NAMES = ("黑色", "阴影", "中间调", "高光", "白色")
+    ZONE_COUNT = len(ZONE_NAMES)
 
     def __init__(self):
         super().__init__()
         self.setFixedHeight(150)
         self.setMouseTracking(True)
         self._hist = None  # 形状 (3, 256)
-        self._tones = [0, 0, 0]  # 阴影、中间调、高光
+        self._tones = [0] * self.ZONE_COUNT  # 黑色、阴影、中间调、高光、白色
         self._hover_zone = None
         self._drag_zone = None
         self._drag_start_y = 0
-        self._drag_start_tones = [0, 0, 0]
+        self._last_y = 0
+        self._drag_start_tones = [0] * self.ZONE_COUNT
 
     def tones(self):
         return tuple(self._tones)
 
-    def set_tones(self, shadows, midtones, highlights):
+    def set_tones(self, blacks=0, shadows=0, midtones=0, highlights=0, whites=0):
         """外部（撤销/跳转）设置数值，不发信号。"""
-        self._tones = [shadows, midtones, highlights]
+        self._tones = [
+            int(blacks), int(shadows), int(midtones), int(highlights), int(whites)
+        ]
         self.update()
 
     def set_image(self, image):
@@ -49,26 +53,15 @@ class HistogramWidget(QWidget):
 
     @staticmethod
     def _smooth_hist(hist):
-        """对 (3,256) 的直方图做高斯平滑，消除空洞 bin 造成的梳齿尖峰。
-
-        只在显示层平滑，不改动真实统计数据（_hist 保持原样）。
-        """
-        sigma = 2.0
-        radius = int(sigma * 3)
-        xs = np.arange(-radius, radius + 1)
-        kernel = np.exp(-(xs ** 2) / (2 * sigma * sigma))
-        kernel /= kernel.sum()
-        out = np.empty_like(hist, dtype=np.float64)
-        for ch in range(hist.shape[0]):
-            padded = np.pad(hist[ch].astype(np.float64), radius, mode="edge")
-            out[ch] = np.convolve(padded, kernel, mode="valid")
-        return out
+        """兼容旧调用：显示层高斯平滑（实现移到 engine.histogram）。"""
+        return smooth_histogram(hist, sigma=3.0)
 
     def _zone_at(self, x):
-        """根据横坐标判断属于哪个区（0/1/2），越界返回 None。"""
-        if not (0 <= x < self.width()):
+        """根据横坐标判断属于哪个区（0~4），越界返回 None。"""
+        w = self.width()
+        if w <= 0 or not (0 <= x < w):
             return None
-        return min(2, int(x / self.width() * 3))
+        return min(self.ZONE_COUNT - 1, int(x / w * self.ZONE_COUNT))
 
     def _value_from_drag(self, zone):
         """根据鼠标当前位置相对起点的垂直位移，算出该区的新值。"""
@@ -116,13 +109,14 @@ class HistogramWidget(QWidget):
 
     def paintEvent(self, event):
         painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing, True)
         w, h = self.width(), self.height()
         painter.fillRect(self.rect(), QColor("#1e1e1e"))
+        zone_w = w / self.ZONE_COUNT
 
-        # 三个区的背景高亮（鼠标悬停或拖拽的那个区）
+        # 五个区的背景高亮（鼠标悬停或拖拽的那个区）
         active = self._drag_zone if self._drag_zone is not None else self._hover_zone
         if active is not None:
-            zone_w = w / 3
             painter.fillRect(int(active * zone_w), 0, int(zone_w), h, QColor(255, 255, 255, 16))
 
         if self._hist is None:
@@ -136,33 +130,48 @@ class HistogramWidget(QWidget):
             ]
             # 平滑：分区映射(adjust_tones)会压缩动态范围，导致某些亮度值被
             # 跳过、直方图出现规律的空洞 bin，对数缩放后放大成梳齿状尖峰。
-            # 显示前做一次高斯平滑，抹掉空洞，得到专业软件那样的连续曲线。
-            smoothed = self._smooth_hist(self._hist)
-            scaled = np.log1p(smoothed)
+            # 显示前先做一次高斯平滑填平空洞，再在对数域轻微平滑并重采样到
+            # 像素级分辨率，配合抗锯齿画出专业软件那样的连续曲线。
+            smoothed = smooth_histogram(self._hist, sigma=3.0)
+            scaled = smooth_histogram(np.log1p(smoothed), sigma=0.7)
             max_val = scaled.max() or 1.0
+            samples = max(2, min(int(w), 1024))
+            src_x = np.linspace(0, 255, samples)
+            bin_x = np.arange(256)
             for ch, color in enumerate(colors):
+                ys = np.interp(src_x, bin_x, scaled[ch])
                 points = QPolygonF()
-                for i in range(256):
-                    x = i / 255.0 * w
-                    y = h - (scaled[ch, i] / max_val) * (h - 6) - 3
+                for i in range(samples):
+                    x = src_x[i] / 255.0 * w
+                    y = h - (ys[i] / max_val) * (h - 6) - 3
                     points.append(QPointF(x, y))
-                painter.setPen(QPen(color, 1.5))
+                painter.setPen(QPen(color, 1.4))
                 painter.setBrush(Qt.NoBrush)
                 painter.drawPolyline(points)
 
-        # 分区分隔线
+        # 五段分隔线
         painter.setPen(QPen(QColor(255, 255, 255, 40), 1))
-        for k in (1, 2):
-            x = int(k * w / 3)
+        for k in range(1, self.ZONE_COUNT):
+            x = int(k * w / self.ZONE_COUNT)
             painter.drawLine(x, 0, x, h)
 
-        # 每个区画一条水平指示线，高度反映该区数值（-100在底，+100在顶）
+        # 每段顶部画区名（小字），中间画指示线，非零或当前区显示数值
+        font = QFont(painter.font())
+        font.setPixelSize(10)
+        painter.setFont(font)
         for zone, value in enumerate(self._tones):
-            zone_w = w / 3
             cx = int((zone + 0.5) * zone_w)
-            y = h / 2 - value / 100.0 * (h / 2 - 12)
-            color = QColor(255, 200, 80) if value != 0 else QColor(200, 200, 200, 120)
+            color = QColor(255, 200, 80) if value != 0 else QColor(200, 200, 200, 140)
             painter.setPen(QPen(color, 2))
-            painter.drawLine(cx - 14, int(y), cx + 14, int(y))
-            painter.setPen(QColor(220, 220, 220))
-            painter.drawText(cx - 40, 2, 80, 14, Qt.AlignCenter, f"{self.ZONE_NAMES[zone]} {value:+d}")
+            y = h / 2 - value / 100.0 * (h / 2 - 12)
+            half = max(8, min(18, int(zone_w * 0.28)))
+            painter.drawLine(cx - half, int(y), cx + half, int(y))
+            name_color = QColor(255, 220, 140) if zone == active else QColor(200, 200, 200, 160)
+            painter.setPen(name_color)
+            painter.drawText(int(zone * zone_w), 2, int(zone_w), 13,
+                             Qt.AlignCenter, self.ZONE_NAMES[zone])
+            if value != 0 or zone == active:
+                painter.setPen(QColor(235, 235, 235))
+                text_y = max(14, min(h - 15, int(y) - 15))
+                painter.drawText(int(zone * zone_w), text_y, int(zone_w), 13,
+                                 Qt.AlignCenter, f"{value:+d}")

@@ -14,14 +14,15 @@ import os
 import numpy as np
 from PIL import Image
 
+from .env_paths import activate_runtime, models_dir
+
 MODEL_NAME = "realesrgan_x4plus.onnx"
 INPUT_TILE = 192       # 每块的有效区域
 TILE_OVERLAP = 32      # 相邻块重叠的有效像素
 TILE_PAD = 32          # 裁块时四周的上下文，等于重叠宽度
 MODEL_SCALE = 4
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_MODEL_PATH = os.path.join(_ROOT, "ai", "models", MODEL_NAME)
+DEFAULT_MODEL_PATH = os.path.join(models_dir(), MODEL_NAME)
 
 
 def _resize_float(arr: np.ndarray, size: tuple[int, int]) -> np.ndarray:
@@ -52,6 +53,7 @@ class Upscaler:
         """模型文件和 onnxruntime 是否齐全，供界面判断是否禁用按钮。"""
         if not os.path.exists(self.model_path):
             return False
+        activate_runtime()
         try:
             import onnxruntime  # noqa: F401
             return True
@@ -62,6 +64,7 @@ class Upscaler:
         if self._session is not None:
             return self._session
 
+        activate_runtime()
         import onnxruntime as ort
 
         if not os.path.exists(self.model_path):
@@ -188,7 +191,20 @@ class Upscaler:
         return Image.fromarray(out, "RGB")
 
 
+_SHARED_UPSCALER = None
+
+
+def get_upscaler(model_path: str | None = None) -> "Upscaler":
+    """返回共享的超分器实例，复用已加载的 onnxruntime 会话。"""
+    global _SHARED_UPSCALER
+    if model_path is not None and os.path.abspath(model_path) != os.path.abspath(DEFAULT_MODEL_PATH):
+        return Upscaler(model_path)
+    if _SHARED_UPSCALER is None:
+        _SHARED_UPSCALER = Upscaler(DEFAULT_MODEL_PATH)
+    return _SHARED_UPSCALER
+
+
 def upscale(image: Image.Image, scale: int = 4, progress=None,
             model_path: str | None = None) -> Image.Image:
-    """便捷函数：每次调用创建一个超分器，适合命令行和一次性任务。"""
-    return Upscaler(model_path).upscale(image, scale, progress)
+    """便捷函数：默认复用共享会话；指定其它模型路径时创建一次性实例。"""
+    return get_upscaler(model_path).upscale(image, scale, progress)

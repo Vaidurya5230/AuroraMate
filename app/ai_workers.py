@@ -14,10 +14,15 @@ from PySide6.QtCore import QThread, Signal
 
 
 def ensure_ai_path():
-    """让后台线程能导入项目根目录下的 ai 模块。"""
+    """让后台线程能导入项目根目录下的 ai 模块，并启用打包版运行时目录。"""
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if root not in sys.path:
         sys.path.insert(0, root)
+    try:
+        from ai.env_paths import activate_runtime
+        activate_runtime()
+    except Exception:
+        pass
 
 
 class InpaintWorker(QThread):
@@ -41,7 +46,7 @@ class InpaintWorker(QThread):
             import importlib
             mod = importlib.import_module("ai.inpaint_engine")
             fb = importlib.import_module("ai.fallback")
-            engine = mod.Inpainter()
+            engine = getattr(mod, "get_inpainter", mod.Inpainter)()
             t0 = time.perf_counter()
             result, downgraded = fb.run_with_cpu_fallback(
                 engine, lambda: engine.inpaint(self._image, self._mask)
@@ -75,7 +80,7 @@ class OutpaintWorker(QThread):
             import importlib
             mod = importlib.import_module("ai.outpaint_engine")
             fb = importlib.import_module("ai.fallback")
-            engine = mod.Outpainter()
+            engine = getattr(mod, "get_outpainter", mod.Outpainter)()
             t0 = time.perf_counter()
             result, downgraded = fb.run_with_cpu_fallback(
                 engine, lambda: engine.outpaint(self._image, self._ratio)
@@ -110,7 +115,7 @@ class DenoiseWorker(QThread):
             import importlib
             mod = importlib.import_module("ai.denoise_engine")
             fb = importlib.import_module("ai.fallback")
-            engine = mod.Denoiser()
+            engine = getattr(mod, "get_denoiser", mod.Denoiser)()
 
             def on_progress(done, total):
                 self.progressChanged.emit(done, total)
@@ -156,7 +161,7 @@ class UpscaleWorker(QThread):
             def on_progress(done, total):
                 self.progressChanged.emit(done, total)
 
-            engine = mod.Upscaler()
+            engine = getattr(mod, "get_upscaler", mod.Upscaler)()
             t0 = time.perf_counter()
             result, downgraded = fb.run_with_cpu_fallback(
                 engine,

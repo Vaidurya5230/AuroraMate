@@ -68,6 +68,26 @@ class ExtraToolsTests(unittest.TestCase):
         self.assertEqual(int(lut[0]), 0)
         self.assertEqual(int(lut[255]), 255)
 
+    def test_curve_lut_is_smooth_monotonic_pchip(self):
+        pts = [[0, 0], [0.25, 0.1], [0.5, 0.6], [0.75, 0.85], [1, 1]]
+        lut = curve_lut(pts)
+        self.assertIsNotNone(lut)
+        # 单调控制点下，单调三次样条不应出现反向震荡
+        self.assertTrue(np.all(np.diff(lut) >= -1e-3))
+        self.assertGreaterEqual(float(lut.min()), 0.0)
+        self.assertLessEqual(float(lut.max()), 255.0)
+        # 与旧的分段线性插值有明显区别（过渡更平滑）
+        linear = np.interp(
+            np.arange(256),
+            [p[0] * 255.0 for p in pts],
+            [p[1] * 255.0 for p in pts],
+        )
+        self.assertGreater(float(np.max(np.abs(lut - linear))), 1.0)
+        # 平段不产生过冲（普通三次样条容易出现鼓包）
+        flat = curve_lut([[0, 0], [0.3, 0.8], [0.6, 0.8], [1, 1]])
+        self.assertLessEqual(float(flat[77:153].max()), 0.8 * 255 + 1.0)
+        self.assertGreaterEqual(float(flat[77:153].min()), 0.8 * 255 - 1.0)
+
     # ---- 色阶 ----
     def test_levels_identity(self):
         out = apply_levels(self.img, [0, 255, 100, 0, 255])
@@ -127,9 +147,16 @@ class ExtraToolsTests(unittest.TestCase):
         params = estimate_auto_tone(img)
         self.assertEqual(len(params), 6)
         self.assertAlmostEqual(params[4], 1.0, places=3)
+        # 偏红图应压低红通道、抬高偏弱的蓝通道（增益方向不能反）
+        self.assertLess(params[3], 1.0, "偏红图应降低红通道增益")
+        self.assertGreater(params[5], 1.0, "偏弱的蓝通道应被抬高")
         out = apply_auto_tone(img, params)
         self.assertEqual(out.size, img.size)
         self.assertGreater(float(np.asarray(out).std()), float(np.asarray(img).std()))
+        before_cast = float(cast[..., 0].mean()) - float(cast[..., 1].mean())
+        out_arr = np.asarray(out, dtype=np.float32)
+        after_cast = float(out_arr[..., 0].mean()) - float(out_arr[..., 1].mean())
+        self.assertLess(after_cast, before_cast, "自动色调应减轻偏红，而不是加重")
 
     def test_auto_tone_strength_zero_identity(self):
         params = estimate_auto_tone(self.img)

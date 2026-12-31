@@ -18,13 +18,14 @@ import threading
 import numpy as np
 from PIL import Image
 
+from .env_paths import activate_runtime, models_dir
+
 MODEL_NAME = "lama_fp32.onnx"
 INPUT_SIZE = 512
 MIN_CONTEXT = 32          # 蒙版周围至少保留的上下文像素
 CONTEXT_RATIO = 0.5       # 额外上下文 = 蒙版较大边的 50%
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_MODEL_PATH = os.path.join(_ROOT, "ai", "models", MODEL_NAME)
+DEFAULT_MODEL_PATH = os.path.join(models_dir(), MODEL_NAME)
 
 
 def mask_to_float(mask) -> np.ndarray:
@@ -60,6 +61,7 @@ class Inpainter:
         """依赖和模型文件是否齐全，供界面给出友好提示。"""
         if not os.path.exists(self.model_path):
             return False
+        activate_runtime()
         try:
             import onnxruntime  # noqa: F401
             return True
@@ -68,6 +70,7 @@ class Inpainter:
 
     def _get_session(self):
         if self._session is None:
+            activate_runtime()
             import onnxruntime as ort
 
             if not os.path.exists(self.model_path):
@@ -169,6 +172,22 @@ class Inpainter:
         return result
 
 
+_SHARED_INPAINTER = None
+
+
+def get_inpainter(model_path: str | None = None) -> "Inpainter":
+    """返回共享的 LaMa 消除器实例，复用已加载的 onnxruntime 会话。
+
+    传入非默认路径时返回独立实例（命令行/测试用）。
+    """
+    global _SHARED_INPAINTER
+    if model_path is not None and os.path.abspath(model_path) != os.path.abspath(DEFAULT_MODEL_PATH):
+        return Inpainter(model_path)
+    if _SHARED_INPAINTER is None:
+        _SHARED_INPAINTER = Inpainter(DEFAULT_MODEL_PATH)
+    return _SHARED_INPAINTER
+
+
 def inpaint(image: Image.Image, mask, model_path: str | None = None) -> Image.Image:
-    """便捷函数：每次调用创建一个消除器，适合命令行和一次性任务。"""
-    return Inpainter(model_path).inpaint(image, mask)
+    """便捷函数：默认复用共享会话；指定其它模型路径时创建一次性实例。"""
+    return get_inpainter(model_path).inpaint(image, mask)

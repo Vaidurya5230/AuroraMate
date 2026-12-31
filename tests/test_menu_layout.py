@@ -91,20 +91,34 @@ class MenuLayoutTest(unittest.TestCase):
         QApplication.processEvents()
         splitter = window._main_splitter
         self.assertIsInstance(splitter, QSplitter)
-        right = splitter.widget(1)
+        self.assertEqual(splitter.count(), 3)
+        left = splitter.widget(0)
+        right = splitter.widget(2)
+        self.assertIsInstance(left, QWidget)
         self.assertIsInstance(right, QWidget)
-        self.assertEqual(right.minimumWidth(), 260)
+        # 右栏上下限（卡片收窄后默认宽度更紧凑）
+        self.assertEqual(right.minimumWidth(), 280)
         self.assertEqual(right.maximumWidth(), 560)
         # 尝试拉宽/拉窄，实际宽度应落在上下限内且确实发生变化
-        splitter.moveSplitter(splitter.width() - 200, 1)
+        splitter.setSizes([290, 300, 431])
         narrow = right.width()
+        self.assertGreaterEqual(narrow, 280)
         self.assertLessEqual(narrow, 560)
-        self.assertGreaterEqual(narrow, 260)
-        splitter.moveSplitter(splitter.width() - 500, 1)
+        splitter.setSizes([290, 300, 650])
         wide = right.width()
         self.assertLessEqual(wide, 560)
-        self.assertGreaterEqual(wide, 260)
+        self.assertGreaterEqual(wide, 280)
         self.assertGreater(wide, narrow)
+        # 左栏同样可拖动调节，范围 190~360
+        self.assertEqual(left.minimumWidth(), 190)
+        self.assertEqual(left.maximumWidth(), 360)
+        splitter.setSizes([100, 700, 326])
+        left_narrow = left.width()
+        self.assertGreaterEqual(left_narrow, 190)
+        splitter.setSizes([500, 300, 326])
+        left_wide = left.width()
+        self.assertLessEqual(left_wide, 360)
+        self.assertGreater(left_wide, left_narrow)
 
 
 if __name__ == "__main__":

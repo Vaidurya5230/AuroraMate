@@ -10,8 +10,9 @@ warnings.simplefilter("ignore", DeprecationWarning)
 
 import numpy as np  # noqa: E402
 from PIL import Image, ImageDraw  # noqa: E402
-from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
+from PySide6.QtCore import QEventLoop, QTimer, QThread, Signal  # noqa: E402
 from PySide6.QtWidgets import QApplication, QGroupBox  # noqa: E402
+from unittest.mock import patch  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -52,10 +53,41 @@ class DenoiseUiTests(unittest.TestCase):
         titles = [g.title() for g in self.w.findChildren(QGroupBox)]
         self.assertIn("AI 降噪 · SCUNet", titles)
         self.assertNotIn("AI 降噪", titles)
-        self.assertEqual(self.w._denoise_strength.value(), 50)
-        self.assertEqual(self.w._denoise_strength_label.text(), "50%")
+        self.assertEqual(self.w._denoise_strength.value(), 0)
+        self.assertEqual(self.w._denoise_strength_label.text(), "0%（未启用）")
         self.assertTrue(self.w._denoise_available)
         self.assertTrue(self.w._denoise_button.isEnabled())
+
+    def test_click_denoise_defaults_to_50_and_respects_manual_strength(self):
+        class FakeWorker(QThread):
+            progressChanged = Signal(int, int)
+            finishedWithImage = Signal(object, float)
+            failed = Signal(str)
+            notice = Signal(str)
+            captured = []
+
+            def __init__(self, image, strength, parent=None):
+                super().__init__(parent)
+                FakeWorker.captured.append(strength)
+
+            def run(self):
+                pass
+
+        with patch("app.ai_panel.DenoiseWorker", FakeWorker):
+            self.w._on_ai_denoise()
+        self.assertEqual(FakeWorker.captured, [50])
+        self.assertEqual(self.w._denoise_strength.value(), 50)
+        self.assertEqual(self.w._denoise_strength_label.text(), "50%")
+        self.assertIn("50%", self.w.statusBar().currentMessage())
+
+        # 用户手动改过强度后，按手动值执行
+        self.w._denoise_worker = None  # 模拟上一次任务已结束
+        self.w._denoise_strength.setValue(25)
+        with patch("app.ai_panel.DenoiseWorker", FakeWorker):
+            self.w._on_ai_denoise()
+        self.assertEqual(FakeWorker.captured, [50, 25])
+        self.assertEqual(self.w._denoise_strength.value(), 25)
+        self.w._denoise_worker = None
 
     def test_stale_result_discarded(self):
         self.w._denoise_source_id = id(self.w._original_full)

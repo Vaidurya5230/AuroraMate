@@ -60,7 +60,7 @@ class AdjustTest(unittest.TestCase):
             "饱和度": adjust_saturation(self.img, 0),
             "色温": adjust_temperature(self.img, 0),
             "锐化": adjust_sharpness(self.img, 0),
-            "色调": adjust_tones(self.img, 0, 0, 0),
+            "色调": adjust_tones(self.img, 0, 0, 0, 0, 0),
         }
         for label, out in cases.items():
             with self.subTest(调整=label):
@@ -112,9 +112,42 @@ class AdjustTest(unittest.TestCase):
         self.assertAlmostEqual(wb, cr, delta=1)
 
     def test_tones_keep_black_white(self):
-        out = adjust_tones(self.img, 30, -20, 10)
+        out = adjust_tones(self.img, 30, -20, 10, 15, -25)
         self.assertEqual(out.getpixel((0, 0)), (0, 0, 0), "纯黑应保留")
         self.assertEqual(out.getpixel((2, 0)), (255, 255, 255), "纯白应保留")
+
+    def test_temperature_extremes_keep_channels_visible(self):
+        gray = Image.new("RGB", (4, 4), (128, 128, 128))
+        warm = adjust_temperature(gray, 100).getpixel((0, 0))
+        cool = adjust_temperature(gray, -100).getpixel((0, 0))
+        self.assertGreater(warm[2], 0, "暖化拉满也不应把蓝通道清零")
+        self.assertGreater(cool[0], 0, "冷化拉满也不应把红通道清零")
+        self.assertGreater(warm[0], 128)
+        self.assertLess(warm[2], 128)
+        self.assertGreater(cool[2], 128)
+        self.assertLess(cool[0], 128)
+        self.assertAlmostEqual(warm[0], cool[2], delta=1)
+        self.assertAlmostEqual(warm[2], cool[0], delta=1)
+        # 中间值单调增强
+        mid = adjust_temperature(gray, 50).getpixel((0, 0))
+        self.assertLess(warm[0], 255)
+        self.assertLess(mid[0], warm[0])
+        self.assertGreater(mid[0], 128)
+
+    def test_five_tone_zones_shift_their_range(self):
+        """五段影调：黑色/白色分别影响暗部与亮部，中间三项影响对应中间范围。"""
+        # 纯灰度图，便于观察每个亮度点被抬升还是压低
+        values = [16, 52, 102, 128, 154, 204, 240]
+        arr = np.array([[[v, v, v] for v in values]], dtype=np.uint8)
+        img = Image.fromarray(arr, "RGB")
+        up = adjust_tones(img, 60, 0, 0, 0, 0)       # 只抬黑色
+        self.assertGreater(up.getpixel((1, 0))[0], 52)
+        self.assertEqual(up.getpixel((5, 0))[0], 204, "远处高光不受黑色影响")
+        down = adjust_tones(img, 0, 0, 0, 0, -50)    # 只压白色
+        self.assertLess(down.getpixel((6, 0))[0], 240)
+        self.assertEqual(down.getpixel((1, 0))[0], 52, "远处暗部不受白色影响")
+        mid = adjust_tones(img, 0, 0, 50, 0, 0)      # 只抬中间调
+        self.assertGreater(mid.getpixel((3, 0))[0], 128)
 
     def test_sharpness_zero_copy_is_independent(self):
         out = adjust_sharpness(self.img, 0)

@@ -10,7 +10,11 @@ from PySide6.QtCore import QPointF, Qt, QRectF, Signal
 from PySide6.QtGui import QPainter, QPainterPath, QPen, QBrush, QColor
 from PySide6.QtWidgets import QWidget
 
+import numpy as np
+
+from engine.curves import curve_lut
 from engine.extra import IDENTITY_CURVE, normalize_curve_points
+from engine.histogram import smooth_histogram
 
 PAD = 14
 HIT_RADIUS = 10
@@ -44,9 +48,9 @@ class CurveWidget(QWidget):
         if values is None or len(values) == 0:
             self._histogram = None
         else:
-            arr = list(values)[:256]
-            peak = max(arr) if max(arr) > 0 else 1
-            self._histogram = [float(v) / peak for v in arr]
+            arr = smooth_histogram(np.asarray(list(values)[:256], dtype=np.float64), sigma=2.5)
+            peak = float(arr.max()) if arr.size and arr.max() > 0 else 1.0
+            self._histogram = arr / peak
         self.update()
 
     def _plot_rect(self) -> QRectF:
@@ -86,28 +90,48 @@ class CurveWidget(QWidget):
             painter.drawLine(QPointF(r.left(), y), QPointF(r.right(), y))
         painter.drawRect(r)
 
-        if self._histogram:
+        if self._histogram is not None and len(self._histogram):
+            # 平滑后的面积图：比 256 根独立柱子更连续，不会出现梳齿毛刺
+            vals = np.asarray(self._histogram, dtype=np.float64)
+            n = max(2, int(r.width()))
+            src_x = np.linspace(0, len(vals) - 1, n)
+            ys = np.interp(src_x, np.arange(len(vals)), vals)
+            area = QPainterPath()
+            area.moveTo(r.left(), r.bottom())
+            for i in range(n):
+                x = r.left() + (i / (n - 1)) * r.width()
+                y = r.bottom() - ys[i] * r.height() * 0.65
+                area.lineTo(x, y)
+            area.lineTo(r.right(), r.bottom())
+            area.closeSubpath()
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(QColor(148, 163, 184, 70)))
-            bw = r.width() / len(self._histogram)
-            for i, v in enumerate(self._histogram):
-                if v > 0:
-                    h = v * r.height() * 0.65
-                    painter.drawRect(QRectF(r.left() + i * bw, r.bottom() - h,
-                                            max(bw - 0.3, 0.5), h))
+            painter.drawPath(area)
 
         # 恒等对角线
         painter.setPen(QPen(QColor("#cbd5e1"), 1, Qt.DashLine))
         painter.drawLine(self._to_widget(0, 0), self._to_widget(1, 1))
 
-        # 曲线折线
+        # 曲线：用与引擎一致的单调三次样条采样绘制，不再是分段折线
         path = QPainterPath()
-        for i, (x, y) in enumerate(self._points):
-            p = self._to_widget(x, y)
-            if i == 0:
-                path.moveTo(p)
-            else:
-                path.lineTo(p)
+        lut = curve_lut(self._points, size=160) if len(self._points) > 2 else None
+        if lut is not None:
+            n = len(lut)
+            for i, value in enumerate(lut):
+                x = i / (n - 1)
+                y = float(value) / 255.0
+                p = self._to_widget(x, y)
+                if i == 0:
+                    path.moveTo(p)
+                else:
+                    path.lineTo(p)
+        else:
+            for i, (x, y) in enumerate(self._points):
+                p = self._to_widget(x, y)
+                if i == 0:
+                    path.moveTo(p)
+                else:
+                    path.lineTo(p)
         painter.setPen(QPen(QColor("#2563eb"), 2.2))
         painter.drawPath(path)
 

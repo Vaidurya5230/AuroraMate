@@ -77,16 +77,31 @@ class ZoomTest(unittest.TestCase):
         self.assertGreater(canvas.zoom(), 1.0)
         self.assertGreater(canvas._display_rect[2], base_width)
 
-    def test_ctrl_wheel_zooms_but_plain_wheel_does_not(self):
+    def test_wheel_zooms_without_ctrl_and_with_ctrl(self):
         canvas = self._canvas()
         plain = _FakeWheelEvent(120, Qt.NoModifier)
         canvas.wheelEvent(plain)
-        self.assertFalse(plain.accepted)
-        self.assertAlmostEqual(canvas.zoom(), 1.0)
-
-        ctrl = _FakeWheelEvent(120, Qt.ControlModifier)
+        self.assertTrue(plain.accepted)
+        self.assertGreater(canvas.zoom(), 1.0)
+        zoomed = canvas.zoom()
+        ctrl = _FakeWheelEvent(-120, Qt.ControlModifier)
         canvas.wheelEvent(ctrl)
         self.assertTrue(ctrl.accepted)
+        self.assertLess(canvas.zoom(), zoomed)
+
+    def test_wheel_zooms_in_mask_tools_and_crop_mode(self):
+        canvas = self._canvas()
+        canvas.set_tool(PhotoCanvas.TOOL_BRUSH)
+        wheel = _FakeWheelEvent(120, Qt.NoModifier)
+        canvas.wheelEvent(wheel)
+        self.assertTrue(wheel.accepted)
+        self.assertGreater(canvas.zoom(), 1.0)
+
+        canvas.reset_zoom()
+        canvas.start_crop((0, 0, 100, 80), (0, 0))
+        wheel2 = _FakeWheelEvent(120, Qt.NoModifier)
+        canvas.wheelEvent(wheel2)
+        self.assertTrue(wheel2.accepted)
         self.assertGreater(canvas.zoom(), 1.0)
 
     def test_image_mapping_after_zoom_and_pan(self):
@@ -133,6 +148,41 @@ class ZoomTest(unittest.TestCase):
         canvas.zoom_in()
         canvas.reset_zoom()
         self.assertAlmostEqual(canvas.zoom(), 1.0)
+
+    def test_set_image_preserve_view_keeps_zoom_and_offset(self):
+        from PIL import Image
+        canvas = self._canvas()
+        canvas.zoom_at(2.5, QPointF(450, 350))
+        zoom = canvas.zoom()
+        offset = canvas._offset
+        canvas.set_image(Image.new("RGB", (400, 300), (60, 90, 120)), preserve_view=True)
+        self.assertAlmostEqual(canvas.zoom(), zoom)
+        self.assertEqual(canvas._offset, offset)
+        canvas.set_image(Image.new("RGB", (400, 300), (60, 90, 120)))
+        self.assertAlmostEqual(canvas.zoom(), 1.0)
+
+    def test_adjustment_render_preserves_zoom(self):
+        from PIL import Image
+        from app.main_window import MainWindow
+        window = MainWindow()
+        try:
+            img = Image.new("RGB", (80, 60), (100, 120, 140))
+            window._original_full = img
+            window._original = img.copy()
+            window._original_fast = img.copy()
+            window._canvas.set_image(window._original)
+            window._render()
+            window._canvas.zoom_at(2.5, QPointF(450, 350))
+            zoom = window._canvas.zoom()
+            offset = window._canvas._offset
+            window._local_sliders["brightness"].setValue(30)
+            window._render()
+            self.assertAlmostEqual(window._canvas.zoom(), zoom, msg="调整参数后不应弹回适应窗口")
+            self.assertEqual(window._canvas._offset, offset)
+            self.assertGreater(zoom, 2.0)
+        finally:
+            window._dirty = False
+            window.close()
 
 
 if __name__ == "__main__":

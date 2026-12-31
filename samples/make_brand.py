@@ -14,7 +14,9 @@ import shutil
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-RES = "D:/Programs/AuroraMate/resources"
+RES = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "resources"
+)
 BRAND_CONFIG = os.path.join(RES, "brand.json")
 
 DEFAULTS = {

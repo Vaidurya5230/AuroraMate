@@ -14,9 +14,14 @@ from engine.adjust import temperature_kelvin_delta
 # AI 消除/扩图/裁剪会不断产生新底图，不设上限会让内存随编辑次数线性增长。
 MAX_HISTORY_STEPS = 40
 
+# 历史总内存上限（字节）：40 步全分辨率大图（如 6000×4000 RGB 约 72 MB/张）
+# 在连续 AI 操作产生多张新底图时仍可能占几 GB，超出预算时同样淘汰最早步骤。
+# 共享同一图像对象的步骤（普通参数调整）只计一次。
+MAX_HISTORY_BYTES = 512 * 1024 * 1024
+
 ADJUST_UNITS = {
     "亮度": "", "对比度": "%", "饱和度": "%", "色温": "", "锐化": "",
-    "阴影": "%", "中间调": "%", "高光": "%",
+    "黑色": "%", "阴影": "%", "中间调": "%", "高光": "%", "白色": "%",
 }
 
 
@@ -39,6 +44,8 @@ class HistoryStep:
     wb: object = None  # (R, G, B) 一键白平衡增益或 None
     effects: object = None  # 六项效果参数；None 兼容旧历史
     extra: object = None  # 曲线/色阶/清晰度/去雾/自动色调；None 兼容旧历史
+    masks: object = None  # 多蒙版层快照 [app.mask_layers.MaskLayer]；None 兼容旧历史
+    active_mask: int = -1  # 当时选中的蒙版层下标
 
 
 def describe_change_delta(name, before, after, prefix="") -> str:
@@ -71,5 +78,75 @@ def trim_history(history: list, index: int, limit: int = MAX_HISTORY_STEPS):
     if excess > 0:
         del history[len(history) - excess:]
         index = min(index, len(history) - 1)
+        trimmed = True
+    return history, index, trimmed
+
+
+def _image_nbytes(image) -> int:
+    """估算一张 PIL 图像占用内存（宽 × 高 × 通道数）。"""
+    try:
+        w, h = image.size
+        mode = getattr(image, "mode", "RGB") or "RGB"
+        channels = {"L": 1, "RGB": 3, "RGBA": 4, "CMYK": 4}.get(mode, 3)
+        return int(w) * int(h) * channels
+    except Exception:
+        return 0
+
+
+def estimate_history_bytes(steps) -> int:
+    """估算一组历史步骤持有的总内存：共享的图像对象只计一次。"""
+    seen_images = set()
+    seen_masks = set()
+    total = 0
+    for step in steps:
+        ref = getattr(step, "image_ref", None)
+        if ref:
+            for image in ref:
+                if image is None:
+                    continue
+                key = id(image)
+                if key in seen_images:
+                    continue
+                seen_images.add(key)
+                total += _image_nbytes(image)
+        mask = getattr(step, "mask", None)
+        if mask is not None:
+            key = id(mask)
+            if key not in seen_masks:
+                seen_masks.add(key)
+                try:
+                    total += int(mask.nbytes)
+                except Exception:
+                    pass
+        for layer in getattr(step, "masks", None) or ():
+            layer_mask = getattr(layer, "mask", None)
+            if layer_mask is None:
+                continue
+            key = id(layer_mask)
+            if key in seen_masks:
+                continue
+            seen_masks.add(key)
+            try:
+                total += int(layer_mask.nbytes)
+            except Exception:
+                pass
+    return total
+
+
+def trim_history_by_memory(history: list, index: int,
+                           max_bytes: int = MAX_HISTORY_BYTES):
+    """按总内存预算裁剪历史：淘汰最早步骤的图像/蒙版引用以释放内存。
+
+    与 trim_history 相同的保留策略：优先淘汰当前步骤之前的旧步骤；
+    当前步骤已是最早一步时淘汰最远的 redo 尾部；至少保留当前这一步。
+    返回 (新列表, 新索引, 是否发生删减)，列表就地修改。
+    """
+    trimmed = False
+    while len(history) > 1 and estimate_history_bytes(history) > max_bytes:
+        if index > 0:
+            del history[0]
+            index -= 1
+        else:
+            del history[-1]
         trimmed = True
     return history, index, trimmed

@@ -13,9 +13,23 @@
 import numpy as np
 
 GRAIN_SEED = 20261221
-_TILE_SIZE = 256
+# 512 的基础 tile 给「粗颗粒」留出足够大的平铺周期，避免大面积纯色下看出重复网格
+_TILE_SIZE = 512
 _CHUNK_ROWS = 256
+# 颗粒大小 1~4 对应的平铺边长（像素）：在 512 基础噪声图上逐级放大，
+# 数值越大颗粒越粗、平铺周期越大（最小 512px，避免大面积纯色出现重复网格）
+_SIZE_CELLS = {1: 512, 2: 640, 3: 800, 4: 1024}
 _cache = {}
+
+
+def grain_cell(size) -> int:
+    """把界面上的颗粒大小 1~4 映射成平铺边长：越大越粗，周期不小于 512px。"""
+    try:
+        key = int(size)
+    except (TypeError, ValueError):
+        key = 2
+    key = max(1, min(4, key))
+    return _SIZE_CELLS[key]
 
 
 def _base_tile(seed):
@@ -85,8 +99,10 @@ def apply_grain(rgb, strength=0, size=2, colorize=0, seed=GRAIN_SEED):
         colorize = 0.0
 
     height, width = out.shape[:2]
-    # 颗粒相对大小固定：预览图和全分辨率图的颗粒观感一致
-    cell = max(16, int(round(_TILE_SIZE / size)))
+    # 颗粒相对大小固定：预览图和全分辨率图的颗粒观感一致。
+    # cell 随 size 增大而增大（把基础噪声图放大），因此 size 越大颗粒越粗，
+    # 而不是把噪声图缩小后高频重复平铺。
+    cell = grain_cell(size)
     tile = _scaled_tile(seed, cell)
     chroma = _scaled_tile(seed + 1, cell) if colorize > 0 else None
     xx = np.arange(width) % cell

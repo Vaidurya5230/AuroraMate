@@ -69,17 +69,33 @@ class NavigatorTests(unittest.TestCase):
         canvas.set_image(None)
         self.assertIsNone(nav._pixmap)
 
-    def test_main_window_toggle(self):
+    def test_main_window_always_shows_navigator(self):
         w = MainWindow()
         w.resize(1000, 700)
         w.show()
         self.app.processEvents()
-        self.assertTrue(w._navigator_toggle.isChecked())
+        # 工具栏不再提供导航器开关，导航器与标题始终显示
+        self.assertFalse(hasattr(w, "_navigator_toggle"))
         self.assertTrue(w._canvas.navigator().isVisible())
-        w._navigator_toggle.setChecked(False)
-        self.assertFalse(w._canvas.navigator().isVisible())
-        w._navigator_toggle.setChecked(True)
-        self.assertTrue(w._canvas.navigator().isVisible())
+        self.assertTrue(w._nav_title.isVisible())
+        w._dirty = False
+        w.close()
+
+    def test_navigator_lives_in_left_panel_above_history(self):
+        w = MainWindow()
+        w.resize(1100, 720)
+        w.show()
+        self.app.processEvents()
+        nav = w._canvas.navigator()
+        # 不再是画布上的浮窗，而是左栏的子控件
+        self.assertIsNot(nav.parentWidget(), w._canvas)
+        self.assertTrue(w._left_widget.isAncestorOf(nav))
+        nav_top = nav.mapTo(w._left_widget, nav.rect().topLeft()).y()
+        history_top = w._history_list.mapTo(w._left_widget, w._history_list.rect().topLeft()).y()
+        self.assertLess(nav_top, history_top, "导航器应在历史记录上方")
+        self.assertGreaterEqual(history_top - (nav_top + nav.height()), 12,
+                                "历史记录应往下留出间距")
+        w._dirty = False
         w.close()
 
 

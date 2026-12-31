@@ -7,7 +7,7 @@
 """
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 from .image_io import to_bytes
 
@@ -52,6 +52,21 @@ def radial_gradient_mask(size, center, radius, feather=0.6, invert=False):
     return (1.0 - t) if invert else t
 
 
+def polygon_mask(size, points, feather=0.0):
+    """套索选区蒙版：把闭合多边形（图片坐标）内部填成 1，外部 0。
+
+    points 少于 3 个时返回全 0；feather>0 时对边缘做轻微高斯羽化。
+    """
+    w, h = size
+    img = Image.new("L", (w, h), 0)
+    if points and len(points) >= 3:
+        draw = ImageDraw.Draw(img)
+        draw.polygon([(float(x), float(y)) for x, y in points], fill=255)
+    if feather and float(feather) > 0:
+        img = img.filter(ImageFilter.GaussianBlur(float(feather)))
+    return np.asarray(img, dtype=np.float32) / 255.0
+
+
 def paint_on_mask(mask, x, y, radius, hardness=0.5, erase=False):
     """在蒙版上画一个圆形笔刷（原地修改 mask，返回 mask）。
 
@@ -67,9 +82,9 @@ def paint_on_mask(mask, x, y, radius, hardness=0.5, erase=False):
         return mask
     yy, xx = np.mgrid[y0:y1, x0:x1]
     dist = np.sqrt((xx - x) ** 2 + (yy - y) ** 2) / r
-    # 硬度决定过渡起点：硬度越高，过渡带越窄
-    edge = max(1e-6, hardness)
-    t = np.clip((1.0 - dist) / (1.0 - hardness + edge), 0, 1)
+    # 硬度决定过渡起点：硬度越高，过渡带越窄；0 时从中心到边缘全程柔和衰减
+    span = max(1e-6, 1.0 - float(hardness))
+    t = np.clip((1.0 - dist) / span, 0, 1)
     t = t * t * (3 - 2 * t)
     if erase:
         region = mask[y0:y1, x0:x1]
