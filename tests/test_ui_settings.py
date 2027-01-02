@@ -211,6 +211,24 @@ class UiSettingsTest(unittest.TestCase):
         self.assertEqual(recent[0], os.path.abspath(paths[5]))
         self.assertEqual(len(set(recent)), len(recent))
 
+    def test_open_image_ignores_checked_bool_from_triggered_signal(self):
+        """菜单「文件 → 打开」的 triggered 会传 checked=False，不能被当成目录。"""
+        from unittest.mock import patch
+        from app.main_window import OPEN_FILE_FILTER
+        w = self._new_window()
+        with patch(
+            "app.main_window.QFileDialog.getOpenFileName",
+            return_value=(self.img_path, OPEN_FILE_FILTER),
+        ) as dialog:
+            # 复现 QAction.triggered.emit(False) 的调用方式
+            w._open_image(False)
+        args = dialog.call_args[0]
+        self.assertEqual(args[0], w)
+        self.assertIsInstance(args[2], str, "目录参数必须是字符串，不能是 bool")
+        self.assertEqual(args[3], OPEN_FILE_FILTER)
+        self.assertIsNotNone(w._original_full, "选中的图片应被载入")
+        self.assertEqual(w._original_full.size, (40, 30))
+
 
 if __name__ == "__main__":
     unittest.main()

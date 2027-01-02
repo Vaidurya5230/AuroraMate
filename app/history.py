@@ -46,6 +46,7 @@ class HistoryStep:
     extra: object = None  # 曲线/色阶/清晰度/去雾/自动色调；None 兼容旧历史
     masks: object = None  # 多蒙版层快照 [app.mask_layers.MaskLayer]；None 兼容旧历史
     active_mask: int = -1  # 当时选中的蒙版层下标
+    pristine_ref: object = None  # 最原始图像 (full, preview, fast) 元组，供原图对比使用
 
 
 def describe_change_delta(name, before, after, prefix="") -> str:
@@ -99,8 +100,10 @@ def estimate_history_bytes(steps) -> int:
     seen_masks = set()
     total = 0
     for step in steps:
-        ref = getattr(step, "image_ref", None)
-        if ref:
+        for ref_attr in ("image_ref", "pristine_ref"):
+            ref = getattr(step, ref_attr, None)
+            if not ref:
+                continue
             for image in ref:
                 if image is None:
                     continue

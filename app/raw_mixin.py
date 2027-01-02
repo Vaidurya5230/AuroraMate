@@ -134,6 +134,9 @@ class RawMixin:
                 self._original_full = load_raw(self._raw_path, params)
                 self._original = make_preview(self._original_full)
                 self._original_fast = make_preview(self._original_full, max_edge=700)
+            self._invalidate_depth_state(clear_focus=False)  # RAW 解码变了，景深需重算
+            if hasattr(self, "_reset_clone_state"):
+                self._reset_clone_state(clear_source=False)
             self._ai_image_id = None  # 图像内容变了，下次 AI 选区重新 set_image
             self._render()
         except Exception as e:

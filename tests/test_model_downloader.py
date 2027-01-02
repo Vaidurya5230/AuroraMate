@@ -37,7 +37,8 @@ class ModelDownloaderTests(unittest.TestCase):
 
     def test_model_catalog_matches_setup_ai(self):
         self.assertEqual(set(md.MODELS), {
-            "lama_fp32.onnx", "realesrgan_x4plus.onnx", "scunet_color_real_psnr.onnx"
+            "lama_fp32.onnx", "realesrgan_x4plus.onnx", "scunet_color_real_psnr.onnx",
+            "depth_anything_v2_small.onnx",
         })
         for name, spec in md.MODELS.items():
             self.assertEqual(len(spec["sha256"]), 64, name)

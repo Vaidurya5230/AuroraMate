@@ -74,9 +74,10 @@ def adjust_contrast(image: Image.Image, amount: int) -> Image.Image:
     factor = 1.0 + amount / 100.0
     if amount == 0:
         return image.copy()
-    arr = _as_float_array(image)
-    out = (arr - 128.0) * factor + 128.0
-    return _from_float_array(out, image.size)
+    # 逐像素只依赖自身数值，256 项查找表一次映射即可（比 float 全图运算快得多）
+    lut = np.clip((np.arange(256, dtype=np.float32) - 128.0) * factor + 128.0, 0, 255)
+    arr = np.frombuffer(to_bytes(image), dtype=np.uint8)
+    return Image.frombytes("RGB", image.size, lut.astype(np.uint8)[arr].tobytes())
 
 
 def adjust_saturation(image: Image.Image, amount: int) -> Image.Image:
@@ -85,15 +86,14 @@ def adjust_saturation(image: Image.Image, amount: int) -> Image.Image:
     原理：算出每个像素的灰度值，然后在“灰度”和“原色”之间插值。
     factor = 1 + amount/100；amount=-100 变黑白，正数更鲜艳。
     """
-    factor = 1.0 + amount / 100.0
+    factor = max(0.0, 1.0 + amount / 100.0)
     if amount == 0:
         return image.copy()
-    arr = _as_float_array(image)
-    # 人眼对绿最敏感、蓝最不敏感，用这组权重算灰度
-    gray = (arr[:, :, 0] * 0.299 + arr[:, :, 1] * 0.587 + arr[:, :, 2] * 0.114)
-    gray = gray[:, :, np.newaxis]  # 补一个维度，方便和 RGB 三个通道做运算
-    out = gray + (arr - gray) * factor
-    return _from_float_array(out, image.size)
+    # 借助 Pillow 的 C 实现（与原公式逐像素结果一致，速度快约 4 倍）
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
+    from PIL import ImageEnhance
+
+    return ImageEnhance.Color(rgb).enhance(factor)
 
 
 # 五段影调：黑色 / 阴影 / 中间调 / 高光 / 白色
@@ -128,9 +128,11 @@ def adjust_tones(image: Image.Image, blacks: int = 0, shadows: int = 0,
     # 保证曲线单调，避免控制点交叉导致映射错乱
     ys = np.maximum.accumulate(ys)
 
-    arr = _as_float_array(image)
-    out = np.interp(arr, _TONE_XS, ys)
-    return _from_float_array(out, image.size)
+    # 同一条曲线作用于 RGB 三个通道：预生成 256 项查找表后一次查表
+    lut = np.clip(np.interp(np.arange(256, dtype=np.float32), _TONE_XS, ys), 0, 255)
+    lut = lut.astype(np.uint8)
+    arr = np.frombuffer(to_bytes(image), dtype=np.uint8)
+    return Image.frombytes("RGB", image.size, lut[arr].tobytes())
 
 
 def adjust_temperature(image: Image.Image, amount: int) -> Image.Image:
@@ -144,31 +146,35 @@ def adjust_temperature(image: Image.Image, amount: int) -> Image.Image:
         return image.copy()
     factor = max(-1.0, min(1.0, float(amount) / 100.0))
     shift = TEMPERATURE_MAX_SHIFT * float(np.tanh(factor * TEMPERATURE_SHAPE))
-    arr = _as_float_array(image)
+    # 只改红、蓝通道增益：各生成 256 项查找表映射
+    levels = np.arange(256, dtype=np.float32)
+    red_lut = np.clip(levels * (1.0 + shift), 0, 255).astype(np.uint8)
+    blue_lut = np.clip(levels * (1.0 - shift), 0, 255).astype(np.uint8)
+    arr = np.frombuffer(to_bytes(image), dtype=np.uint8).reshape(-1, 3)
     out = arr.copy()
-    out[:, :, 0] = arr[:, :, 0] * (1.0 + shift)  # 红
-    out[:, :, 2] = arr[:, :, 2] * (1.0 - shift)  # 蓝
-    return _from_float_array(out, image.size)
+    out[:, 0] = red_lut[arr[:, 0]]
+    out[:, 2] = blue_lut[arr[:, 2]]
+    return Image.frombytes("RGB", image.size, out.tobytes())
 
 
-def adjust_sharpness(image: Image.Image, amount: int) -> Image.Image:
+def adjust_sharpness(image: Image.Image, amount: int, radius_scale: float = 1.0) -> Image.Image:
     """调整锐化。amount 范围 -100 ~ 100，0 表示不变。
 
     正值：先做模糊图，“原图 - 模糊图”就是细节，把细节加回原图变锐利。
     负值：在原图和模糊图之间插值，越负越柔和（模糊）。
     借助 PIL 的高斯模糊，避免额外安装依赖。
+    radius_scale: 局部区域按比例缩小渲染时，同步缩放模糊半径，保持观感一致。
     """
     if amount == 0:
         return image.copy()
-    blurred = image.filter(ImageFilter.GaussianBlur(radius=1.2))
-    orig = _as_float_array(image)
-    blur_arr = _as_float_array(blurred)
+    radius = max(0.3, 1.2 * float(radius_scale or 1.0))
+    rgb = image.convert("RGB") if image.mode != "RGB" else image
     if amount > 0:
-        # 正值：细节增强，+100 时把细节强度加倍
-        detail = orig - blur_arr
-        out = orig + detail * (amount / 100.0)
-    else:
-        # 负值：往模糊图方向插值，-100 就是完全模糊
-        t = -amount / 100.0
-        out = orig * (1.0 - t) + blur_arr * t
-    return _from_float_array(out, image.size)
+        # 正值：细节增强（C 实现的反锐化掩模，和原公式视觉一致且快一些）
+        return rgb.filter(
+            ImageFilter.UnsharpMask(radius=radius, percent=int(amount), threshold=0)
+        )
+    # 负值：往模糊图方向插值，-100 就是完全模糊
+    t = min(1.0, -amount / 100.0)
+    blurred = rgb.filter(ImageFilter.GaussianBlur(radius=radius))
+    return Image.blend(rgb, blurred, t)

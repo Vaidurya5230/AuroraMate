@@ -14,8 +14,11 @@ from .image_io import to_bytes
 LUMA = np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
 
-def apply_clarity(image: Image.Image, strength: int = 0) -> Image.Image:
-    """增强中频细节与局部对比度，strength 范围 0~100。"""
+def apply_clarity(image: Image.Image, strength: int = 0, max_edge=None) -> Image.Image:
+    """增强中频细节与局部对比度，strength 范围 0~100。
+
+    max_edge: 局部渲染（ROI）时传入整张图的长边，保证模糊半径与整图渲染一致。
+    """
     amount = max(0, min(100, int(strength)))
     if amount == 0:
         return image.copy()
@@ -23,7 +26,8 @@ def apply_clarity(image: Image.Image, strength: int = 0) -> Image.Image:
     arr = np.frombuffer(to_bytes(image), dtype=np.uint8).astype(np.float32).reshape(h, w, 3)
     luma = arr @ LUMA
     # 中频 = 原亮度 - 高斯模糊亮度，半径随图像尺寸略微缩放
-    radius = max(2.0, min(12.0, max(w, h) / 160.0))
+    basis = max(w, h) if max_edge is None else max(int(max_edge), 1)
+    radius = max(2.0, min(12.0, basis / 160.0))
     blurred = np.asarray(
         Image.fromarray(luma.astype(np.uint8), "L").filter(ImageFilter.GaussianBlur(radius)),
         dtype=np.float32,

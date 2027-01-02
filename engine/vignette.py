@@ -50,8 +50,13 @@ def apply_vignette(rgb, strength=0, radius=50, softness=50):
     return np.clip(out, 0.0, 1.0)
 
 
-def apply_vignette_to_image(image, strength=0, radius=50, softness=50):
-    """PIL 版本：接收 RGB 图像，返回加过暗角的新图像。"""
+def apply_vignette_to_image(image, strength=0, radius=50, softness=50,
+                           full_size=None, offset=None):
+    """PIL 版本：接收 RGB 图像，返回加过暗角的新图像。
+
+    full_size=(宽, 高) 与 offset=(x, y) 用于局部区域渲染（ROI）：
+    按整图坐标计算每个像素的暗角权重，保证和整图渲染的效果一致。
+    """
     from PIL import Image
 
     from .image_io import to_bytes
@@ -59,6 +64,27 @@ def apply_vignette_to_image(image, strength=0, radius=50, softness=50):
     w, h = image.size
     arr = np.frombuffer(to_bytes(image), dtype=np.uint8).astype(np.float32)
     arr = arr.reshape(h, w, 3) / 255.0
-    out = apply_vignette(arr, strength, radius, softness)
+    if full_size is None:
+        out = apply_vignette(arr, strength, radius, softness)
+    else:
+        try:
+            strength_f = min(float(strength), 100.0)
+        except (TypeError, ValueError):
+            strength_f = 0.0
+        if strength_f <= 0.0:
+            out = arr.copy()
+        else:
+            fw, fh = float(full_size[0]), float(full_size[1])
+            ox, oy = (float(offset[0]), float(offset[1])) if offset else (0.0, 0.0)
+            yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+            nx = (xx + ox + 0.5) / fw * 2.0 - 1.0
+            ny = (yy + oy + 0.5) / fh * 2.0 - 1.0
+            distance = np.sqrt(nx * nx + ny * ny) / np.sqrt(2.0)
+            inner = 0.75 - float(radius) / 100.0 * 0.5
+            feather = 0.05 + float(softness) / 100.0 * 0.45
+            feather = min(feather, max(1.0 - inner, 0.05))
+            weight = _smoothstep(inner, inner + feather, distance)
+            factor = 1.0 - (strength_f / 100.0) * 0.85 * weight
+            out = np.clip(arr * factor[..., None], 0.0, 1.0)
     clipped = np.clip(out * 255.0, 0, 255).astype(np.uint8)
     return Image.frombytes("RGB", (w, h), clipped.tobytes())

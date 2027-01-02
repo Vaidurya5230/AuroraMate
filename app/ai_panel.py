@@ -121,7 +121,7 @@ class AIPanelMixin:
         self._ai_cancel_button.setVisible(False)
         env_layout.addWidget(self._ai_cancel_button)
         env_hint = QLabel(
-            "会下载推理依赖与三个模型（约 350 MB），支持断点续传（取消或断网后"
+            "会下载推理依赖与四个模型（约 440 MB），支持断点续传（取消或断网后"
             "再点一次从断点继续），完成后自动校验并重新检测。"
         )
         env_hint.setWordWrap(True)
@@ -311,7 +311,7 @@ class AIPanelMixin:
         self._ai_env_status.setText(
             "正在安装：请在弹出的命令行窗口查看进度，完成后会自动重新检测。"
         )
-        self.statusBar().showMessage("AI 功能安装中：依赖和模型总大小约 330 MB...")
+        self.statusBar().showMessage("AI 功能安装中：依赖和模型总大小约 440 MB...")
         timer = QTimer(self)
         timer.setInterval(1500)
         timer.timeout.connect(self._poll_ai_install)
@@ -355,7 +355,7 @@ class AIPanelMixin:
     # ---------- 打包版：软件内安装 ----------
 
     def _start_frozen_ai_install(self):
-        """打包版一键安装：后台线程下载 onnxruntime 与三个模型。"""
+        """打包版一键安装：后台线程下载 onnxruntime 与四个模型。"""
         if self._ai_install_proc is not None or self._ai_install_worker is not None:
             return
         worker = AIInstallWorker(self)
@@ -370,8 +370,8 @@ class AIPanelMixin:
         self._ai_cancel_button.setEnabled(True)
         self._ai_cancel_button.setText("取消安装")
         self._ai_cancel_button.setVisible(True)
-        self._ai_env_status.setText("准备下载 onnxruntime 与模型（约 350 MB）...")
-        self.statusBar().showMessage("AI 功能安装中：约 350 MB，请保持网络连接...")
+        self._ai_env_status.setText("准备下载 onnxruntime 与模型（约 440 MB）...")
+        self.statusBar().showMessage("AI 功能安装中：约 440 MB，请保持网络连接...")
         worker.start()
 
     def _on_ai_cancel_clicked(self):
@@ -486,6 +486,8 @@ class AIPanelMixin:
         self._original_full = image
         self._original = make_preview(image)
         self._original_fast = make_preview(image, max_edge=700)
+        self._invalidate_depth_state(clear_focus=False)  # 画面内容变了，景深需重算
+        self._reset_clone_state(clear_source=False)
         self._clear_all_masks()
         self._ai_image_id = None
         self._render()
@@ -691,6 +693,11 @@ class AIPanelMixin:
         self._original_full = image
         self._original = make_preview(image)
         self._original_fast = make_preview(image, max_edge=700)
+        # 最原始图像同步扩到同样大小的画布（原图居中、新增区域补黑），尺寸保持对齐
+        pad_x, pad_y = getattr(self, "_outpaint_pad", (0, 0))
+        self._pad_pristine_for_outpaint(pad_x, pad_y)
+        self._invalidate_depth_state()  # 扩图改变了画面范围，景深与焦点标记重置
+        self._reset_clone_state()  # 扩图画布尺寸变化，仿制取样点坐标失效
         self._ai_points = []
         self._ai_image_id = None
         if stored_layers is not None:
@@ -832,6 +839,8 @@ class AIPanelMixin:
         self._original_full = image
         self._original = make_preview(image)
         self._original_fast = make_preview(image, max_edge=700)
+        self._invalidate_depth_state(clear_focus=False)  # 画面内容变了，景深需重算
+        self._reset_clone_state(clear_source=False)
         self._ai_points = []
         self._ai_image_id = None
         if self._split_compare_ref is not None:

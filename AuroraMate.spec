@@ -17,6 +17,7 @@ a = Analysis(
         ('resources/splash_bg.png', 'resources'),
         ('resources/brand.json', 'resources'),
         ('resources/luts', 'resources/luts'),
+        ('resources/lensfun', 'resources/lensfun'),
         ('VERSION', '.'),
     ],
     hiddenimports=[
@@ -29,6 +30,9 @@ a = Analysis(
         'ai.outpaint_engine',
         'ai.denoise_engine',
         'ai.fallback',
+        'engine.lens_db',  # 内置 lensfun 镜头库（按 EXIF 自动匹配）
+        'engine.depth',  # 镜头模糊的景深估计（可选 AI 模型 / 简易估算）
+        'engine.roi',  # 放大检视的局部区域全分辨率渲染（后台线程动态导入）
     ],
     hookspath=[],
     hooksconfig={},

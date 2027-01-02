@@ -1,4 +1,4 @@
-"""打包版「一键安装 AI 功能」：在软件内下载 onnxruntime 与三个模型。
+"""打包版「一键安装 AI 功能」：在软件内下载 onnxruntime 与四个模型（含镜头模糊用的深度模型）。
 
 打包版没有 Python 环境和 pip，因此不走 setup_ai.py，而是：
 1. 从清华镜像（失败换 PyPI）找到匹配当前 Python 版本的 onnxruntime CPU 版 wheel；
@@ -35,7 +35,7 @@ from ai.env_paths import (
 class InstallCancelled(Exception):
     """用户取消安装；已下载的 .part 文件保留，下次点击可继续。"""
 
-# 三个 ONNX 模型的镜像地址与官方校验值（与 tools/setup_ai.py 保持一致）
+# 四个 ONNX 模型的镜像地址与官方校验值（与 tools/setup_ai.py 保持一致）
 MODELS = {
     "lama_fp32.onnx": {
         "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
@@ -59,6 +59,14 @@ MODELS = {
         "urls": [
             "https://hf-mirror.com/Rennart/RennartDenoise-onnx/resolve/main/denoise/scunet_color_real_psnr.onnx?download=true",
             "https://huggingface.co/Rennart/RennartDenoise-onnx/resolve/main/denoise/scunet_color_real_psnr.onnx?download=true",
+        ],
+    },
+    "depth_anything_v2_small.onnx": {
+        "sha256": "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c",
+        "size_mb": 95,
+        "urls": [
+            "https://hf-mirror.com/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx?download=true",
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx?download=true",
         ],
     },
 }

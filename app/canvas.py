@@ -1,13 +1,17 @@
 """照片画布控件（app 层）。
 
 显示照片，并支持：
-- 蒙版绘制（线性渐变/径向渐变/画笔）
-- 裁剪框交互（拖动/缩放/比例锁定）
+- 蒙版绘制（线性渐变/径向渐变/画笔/套索）与 AI 选区点选
+- 裁剪框交互（拖动/缩放/比例锁定）、Upright 引导线、镜头模糊焦点标记
+- 仿制图章（Alt+点击取源、左键拖动涂抹、画笔圆环与取样点标记）
+- 放大检视：按视口绘制、高 DPI 物理像素渲染、原图局部细节层
 负责把窗口坐标换算成图片坐标——这是缩放显示下的关键。
 """
 
+import math
+
 import numpy as np
-from PySide6.QtCore import Qt, QPointF, QRect, QSize, Signal
+from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QSize, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap, QImage
 from PySide6.QtWidgets import QLabel, QSizePolicy
 
@@ -33,6 +37,18 @@ class PhotoCanvas(QLabel):
     splitMoved = Signal(float)
     # 显示缩放倍率变化（1.0 = 适应窗口）
     zoomChanged = Signal(float)
+    # Upright 引导线画完：参数是当前显示图的图片像素坐标 (x0, y0, x1, y1)
+    guideDrawn = Signal(float, float, float, float)
+    # 镜头模糊：点击画面选焦点，参数为当前显示图的图片像素坐标 (x, y)
+    focusPicked = Signal(float, float)
+    # 视图变化（缩放/平移/尺寸变化/换图），主窗口据此按需渲染高分辨率细节
+    viewChanged = Signal()
+    # 仿制图章：Alt+点击设置取样点；拖动涂抹一笔（参数均为显示图归一化坐标 0~1）
+    cloneSourcePicked = Signal(float, float)
+    cloneStrokeStarted = Signal(float, float)
+    cloneStrokeMoved = Signal(float, float)
+    cloneStrokeFinished = Signal()
+    cloneNeedsSource = Signal()
 
     TOOL_NONE = "none"
     TOOL_LINEAR = "linear"
@@ -41,6 +57,9 @@ class PhotoCanvas(QLabel):
     TOOL_LASSO = "lasso"
     TOOL_AI = "ai"
     TOOL_ZOOM = "zoom"   # 鼠标模式：拖动平移，单击不触发 AI 选区
+    TOOL_GUIDE = "guide"  # Upright 引导模式：拖动画面画一条参考直线
+    TOOL_FOCUS = "focus"  # 镜头模糊：单击画面选择焦点的位置
+    TOOL_CLONE = "clone"  # 仿制图章：Alt+点击取源，左键拖动涂抹
 
     # 裁剪框手柄命中区域（图片像素）
     HANDLE = 18
@@ -56,7 +75,16 @@ class PhotoCanvas(QLabel):
         self.setMinimumSize(1, 1)
 
         self._pixmap = None       # 原始尺寸图
-        self._scaled_pixmap = None  # 缩放到控件后的图（叠加绘制的基准）
+        self._scaled_pixmap = None  # 兼容旧属性：不再预生成整张缩放图
+        self._fit_cache = None    # 适应窗口时按设备像素预缩小的显示图
+        self._fit_cache_key = None
+        self._compare_fit_cache = None
+        self._compare_fit_cache_key = None
+        # 高分辨率细节层（放大检视时由主窗口按视口渲染的原图细节，叠在底图上）
+        self._detail_pixmap = None
+        self._detail_src_rect = None  # 对应底图的图片像素区域 (x0,y0,x1,y1)
+        # 整张原图的全分辨率尺寸（用于 1:1 按钮；未设置时按当前显示图算）
+        self._source_full_size = None
         self._image_size = None
         self._display_rect = None
         self._mask = None
@@ -69,6 +97,24 @@ class PhotoCanvas(QLabel):
         self._drag_start = None
         self._last_point = None
         self._lasso_points = []  # 套索拖动经过的图片坐标点
+
+        # Upright 引导线（图片像素坐标，由主窗口换算后传入；只负责显示）
+        self._guides = []          # [(x0, y0, x1, y1), ...]
+        self._guide_start = None   # 当前正在拖的引导线起点
+        self._guide_current = None
+
+        # 镜头模糊的焦点标记（图片像素坐标；只负责显示）
+        self._focus_point = None
+
+        # 仿制图章（均使用显示图归一化坐标 0~1，缩放/预览分辨率变化也不失效）
+        self._clone_source = None       # 取样点标记位置
+        self._clone_cursor = None       # 画笔圆环位置（鼠标悬停/拖动时）
+        self._clone_radius_norm = 0.01  # 笔刷半径 / 显示图宽
+        self._clone_dragging = False
+        self._clone_live_offset = None  # 拖动中取样偏移（用于让取样标记跟随）
+        # 鼠标中键拖动平移（所有工具通用；仿制图章时不用切回鼠标模式也能挪画面）
+        self._mid_panning = False
+        self._mid_pan_start = None
 
         # AI 工具：区分「单击选区」和「按住拖动=画笔微调」
         self._ai_press_pos = None   # 按下时的屏幕坐标 (x, y)
@@ -91,12 +137,14 @@ class PhotoCanvas(QLabel):
 
         # 显示缩放（只影响预览，不改动图片本身）
         self._zoom = 1.0
-        self._max_zoom = 8.0
+        # 最大放大倍数用「相对原图像素的百分比」表示：20000% 即一个原图像素占 200 个屏幕像素
+        self._max_zoom_percent = 20000.0
+        self._max_zoom = None  # 兼容旧属性，实际上限由 zoom_limit() 按画布尺寸换算
         self._offset = (0.0, 0.0)   # 整张显示图左上角在控件里的坐标
         self._pan_dragging = False
         self._pan_start = None
 
-        # 导航器小窗（浮在右下角，跟随缩放/平移更新视野框）
+        # 导航器小窗（跟随缩放/平移更新视野框）
         self._navigator = NavigatorWidget(self)
         self._navigator.navigateRequested.connect(self._on_navigator_navigate)
         self._navigator.raise_()
@@ -158,10 +206,14 @@ class PhotoCanvas(QLabel):
         原地重绘，避免放大观察细节时一改滑块就弹回适应窗口）；
         打开新图、裁剪/旋转/扩图等改变画布的操作保持默认 False 回到适应窗口。
         """
+        self._detail_pixmap = None
+        self._detail_src_rect = None
         if image is None:
             self._pixmap = None
             self._image_size = None
             self._display_rect = None
+            self._fit_cache = None
+            self._fit_cache_key = None
             self._navigator.set_image(None)
             self.clear()
             return
@@ -169,6 +221,8 @@ class PhotoCanvas(QLabel):
         w, h = image.size
         qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
         self._pixmap = QPixmap.fromImage(qimage)
+        self._fit_cache = None
+        self._fit_cache_key = None
         self._navigator.set_image(image)
         if not preserve_view:
             # 换图后回到适应窗口，避免上一张图的放大倍数/平移位置残留
@@ -177,6 +231,58 @@ class PhotoCanvas(QLabel):
         self._rescale()
         self._refresh_display()
         self.zoomChanged.emit(self._zoom)
+
+    def set_source_full_size(self, size):
+        """告诉画布整张原图的分辨率 (宽, 高)，1:1 按钮按原图像素取景。"""
+        self._source_full_size = None if size is None else (int(size[0]), int(size[1]))
+
+    def set_detail_image(self, image, src_rect):
+        """设置放大检视的高分辨率细节层。
+
+        image: PIL 图（原图对应区域的全分辨率渲染结果）；
+        src_rect: 该区域在当前显示底图上的图片像素坐标 (x0, y0, x1, y1)。
+        细节层只影响显示，不改变图片尺寸、坐标映射和任何交互。
+        """
+        if image is None or src_rect is None:
+            self.clear_detail_image()
+            return
+        w, h = image.size
+        qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
+        self._detail_pixmap = QPixmap.fromImage(qimage)
+        self._detail_src_rect = tuple(float(v) for v in src_rect)
+        self.update()
+
+    def clear_detail_image(self):
+        if self._detail_pixmap is not None or self._detail_src_rect is not None:
+            self._detail_pixmap = None
+            self._detail_src_rect = None
+            self.update()
+
+    def visible_image_rect(self, margin=0.0):
+        """当前视口可见的底图区域（图片像素坐标，浮点，已裁剪到图内）。
+
+        未放大（适应窗口）时返回 None；margin 为向四周额外扩展的比例。
+        """
+        if self._display_rect is None or self._image_size is None or self._zoom <= 1.001:
+            return None
+        dx, dy, dw, dh = self._display_rect
+        vx0 = max(0, dx)
+        vy0 = max(0, dy)
+        vx1 = min(self.width(), dx + dw)
+        vy1 = min(self.height(), dy + dh)
+        if vx1 <= vx0 or vy1 <= vy0:
+            return None
+        iw, ih = self._image_size
+        x0 = (vx0 - dx) / max(1, dw) * iw
+        x1 = (vx1 - dx) / max(1, dw) * iw
+        y0 = (vy0 - dy) / max(1, dh) * ih
+        y1 = (vy1 - dy) / max(1, dh) * ih
+        mx = (x1 - x0) * max(0.0, float(margin))
+        my = (y1 - y0) * max(0.0, float(margin))
+        return (
+            max(0.0, x0 - mx), max(0.0, y0 - my),
+            min(float(iw), x1 + mx), min(float(ih), y1 + my),
+        )
 
     def set_compare_image(self, image):
         """设置滑杆左侧显示的原图；传 None 清除。"""
@@ -188,11 +294,14 @@ class PhotoCanvas(QLabel):
             qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
             self._compare_pixmap = QPixmap.fromImage(qimage)
             self._compare_scaled = None
-            self._rescale_compare()
+        self._compare_fit_cache = None
+        self._compare_fit_cache_key = None
         self._refresh_display()
 
     def set_split_enabled(self, enabled):
         self._split_enabled = bool(enabled)
+        if not self._split_enabled:
+            self._split_dragging = False
         self._refresh_display()
 
     def set_split_ratio(self, ratio):
@@ -202,19 +311,23 @@ class PhotoCanvas(QLabel):
     def split_ratio(self):
         return self._split_ratio
 
-    def _rescale_compare(self):
-        if self._compare_pixmap is None or self._display_rect is None:
-            return
-        target = QSize(self._display_rect[2], self._display_rect[3])
-        self._compare_scaled = self._compare_pixmap.scaled(
-            target, Qt.KeepAspectRatio, Qt.SmoothTransformation
-        )
-
     def _split_handle_x(self):
         if not self._split_enabled or self._display_rect is None:
             return None
         dx, dy, dw, dh = self._display_rect
         return dx + dw * self._split_ratio
+
+    def _split_handle_hit(self, x, y=None):
+        """坐标 (x, y) 是否落在对比滑杆的手柄上（横向 ±14px，纵向在画面范围内）。"""
+        if not self._split_enabled or self._display_rect is None:
+            return False
+        handle_x = self._split_handle_x()
+        if handle_x is None or abs(x - handle_x) > 14:
+            return False
+        if y is None:
+            return True
+        dy, dh = self._display_rect[1], self._display_rect[3]
+        return dy - 12 <= y <= dy + dh + 12
 
     def set_mask(self, mask):
         self._mask = None if mask is None else np.array(mask, dtype=np.float32)
@@ -223,9 +336,83 @@ class PhotoCanvas(QLabel):
     def mask(self):
         return self._mask
 
+    def set_guides(self, lines):
+        """设置要叠加显示的引导线（当前显示图的图片像素坐标）。"""
+        self._guides = [tuple(float(v) for v in line) for line in (lines or [])]
+        self._refresh_display()
+
+    def guides(self):
+        return list(self._guides)
+
+    def set_focus_point(self, x=None, y=None):
+        """设置/清除焦点标记（图片像素坐标）；传 None 清除。"""
+        if x is None or y is None:
+            self._focus_point = None
+        else:
+            self._focus_point = (float(x), float(y))
+        if self._pixmap is not None:
+            self._refresh_display()
+
+    def focus_point(self):
+        return self._focus_point
+
+    def set_clone_source(self, u=None, v=None):
+        """设置/清除仿制取样点（显示图归一化坐标）；传 None 清除。"""
+        if u is None or v is None:
+            self._clone_source = None
+        else:
+            self._clone_source = (float(u), float(v))
+        if self._tool == self.TOOL_CLONE:
+            self.update()
+
+    def clone_source(self):
+        return self._clone_source
+
+    def set_clone_radius(self, radius_norm):
+        """设置仿制画笔圆环半径（相对显示图宽度的比例）。"""
+        try:
+            value = float(radius_norm)
+        except (TypeError, ValueError):
+            value = 0.01
+        self._clone_radius_norm = max(0.0, value)
+        if self._tool == self.TOOL_CLONE:
+            self.update()
+
+    def set_clone_live_offset(self, du=None, dv=None):
+        """拖动中告知取样标记相对画笔的偏移（归一化）；None 表示停止跟随。"""
+        if du is None or dv is None:
+            self._clone_live_offset = None
+        else:
+            self._clone_live_offset = (float(du), float(dv))
+        if self._tool == self.TOOL_CLONE:
+            self.update()
+
+    def set_clone_preview_image(self, image):
+        """仿制拖动中的实时预览：替换当前显示图，不改尺寸/缩放/交互状态。"""
+        if image is None or self._image_size is None:
+            return
+        w, h = image.size
+        qimage = QImage(to_bytes(image), w, h, 3 * w, QImage.Format_RGB888)
+        self._pixmap = QPixmap.fromImage(qimage)
+        self._fit_cache = None
+        self._fit_cache_key = None
+        self.update()
+
     def set_tool(self, tool):
         self._tool = tool
         self._lasso_points = []
+        if tool != self.TOOL_GUIDE:
+            self._guide_start = None
+            self._guide_current = None
+        if tool != self.TOOL_CLONE:
+            # 离开仿制图章时撤掉画笔圆环与拖动状态，保留取样点供下次回来使用
+            self._clone_cursor = None
+            self._clone_dragging = False
+            self._clone_live_offset = None
+        if self._guides:
+            self._refresh_display()
+        else:
+            self.update()
         if not self._crop_mode:
             if tool == self.TOOL_ZOOM:
                 self.setCursor(Qt.OpenHandCursor)
@@ -278,6 +465,19 @@ class PhotoCanvas(QLabel):
             return None
         return ((x - dx) / max(1, dw), (y - dy) / max(1, dh))
 
+    def zoom_limit(self):
+        """当前画布允许的最大缩放倍数（按显示百分比上限换算，随窗口尺寸/原图大小变化）。"""
+        fit = self._fit_size()
+        if fit is None or fit.width() <= 0 or self._pixmap is None:
+            return None
+        src_w = (self._source_full_size[0] if self._source_full_size
+                 else self._pixmap.width())
+        if src_w <= 0:
+            return None
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        max_display_w = src_w * (float(self._max_zoom_percent) / 100.0) / max(dpr, 1e-6)
+        return max(1.0, max_display_w / fit.width())
+
     def zoom_at(self, factor, anchor=None):
         """以 anchor（控件坐标）为中心缩放；anchor 为 None 时以画面中心为准。"""
         if self._pixmap is None:
@@ -285,7 +485,12 @@ class PhotoCanvas(QLabel):
         if anchor is None:
             anchor = QPointF(self.width() / 2.0, self.height() / 2.0)
         ratio = self._image_ratio_at(anchor)
-        new_zoom = max(1.0, min(self._max_zoom, self._zoom * float(factor)))
+        new_zoom = max(1.0, self._zoom * float(factor))
+        if not math.isfinite(new_zoom):
+            return
+        limit = self.zoom_limit()
+        if limit is not None:
+            new_zoom = min(new_zoom, limit)
         if abs(new_zoom - self._zoom) < 1e-6:
             return
         self._zoom = new_zoom
@@ -319,15 +524,21 @@ class PhotoCanvas(QLabel):
         self.zoomChanged.emit(self._zoom)
 
     def zoom_actual(self):
-        """放大到 1:1（一个图像像素对应一个屏幕像素）；小图保持适应窗口。"""
+        """放大到 1:1（一个原图像素对应一个屏幕物理像素）；小图保持适应窗口。"""
         if self._pixmap is None:
             return
-        avail = self.size() - QSize(self.PADDING * 2, self.PADDING * 2)
-        if avail.width() < 1 or avail.height() < 1:
+        fit = self._fit_size()
+        if fit is None:
             return
-        fit = self._pixmap.scaled(avail, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        target = self._pixmap.width() / max(1, fit.width())
-        self._zoom = max(1.0, min(self._max_zoom, target))
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        # 有全分辨率原图时，1:1 = 一个原图像素对应一个屏幕物理像素（类似 LR 的 100%）
+        src_w = (self._source_full_size[0] if self._source_full_size
+                 else self._pixmap.width())
+        target = (src_w / max(dpr, 1e-6)) / max(1, fit.width())
+        limit = self.zoom_limit()
+        if limit is not None:
+            target = min(target, limit)
+        self._zoom = max(1.0, target)
         self._offset = (0.0, 0.0)
         self._rescale()
         self._refresh_display()
@@ -462,36 +673,43 @@ class PhotoCanvas(QLabel):
     # 图片四周留白（屏幕像素）：避免裁剪框四角顶到控件边缘、难以拖动
     PADDING = 24
 
+    def _fit_size(self):
+        """适应窗口时图片的显示尺寸（逻辑像素，已扣除四周留白）。"""
+        if self._pixmap is None:
+            return None
+        target = self.size() - QSize(self.PADDING * 2, self.PADDING * 2)
+        if target.width() < 1 or target.height() < 1:
+            return None
+        iw, ih = max(1, self._pixmap.width()), max(1, self._pixmap.height())
+        scale = min(target.width() / iw, target.height() / ih)
+        return QSize(max(1, int(round(iw * scale))), max(1, int(round(ih * scale))))
+
     def _rescale(self):
+        """只更新图片的显示矩形（逻辑坐标），不再预先缩放出整张放大图。
+
+        放大时直接把源图按视口可见区域画到屏幕，避免 8 倍缩放时生成
+        8000×5000 的超大 QPixmap（既慢又占内存），同时保留真实的细节。
+        """
         if self._pixmap is None:
             return
-        # 缩放目标尺寸扣掉四周留白，让图片周围有一圈深色空间
-        avail = self.size()
-        target = avail - QSize(self.PADDING * 2, self.PADDING * 2)
-        if target.width() < 1 or target.height() < 1:
+        fit = self._fit_size()
+        if fit is None:
             return
-        # 先算出适应窗口的尺寸，放大时再从原始 pixmap 重采样，
-        # 而不是把已经缩小过的图拉大，这样放大后仍然清晰。
-        fit = self._pixmap.scaled(target, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        limit = self.zoom_limit()
+        if limit is not None and self._zoom > limit:
+            self._zoom = limit
         if self._zoom <= 1.001:
-            scaled = fit
+            dw, dh = fit.width(), fit.height()
             self._offset = (0.0, 0.0)
         else:
-            size = QSize(
-                max(1, int(round(fit.width() * self._zoom))),
-                max(1, int(round(fit.height() * self._zoom))),
-            )
-            scaled = self._pixmap.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            dw = max(1, int(round(fit.width() * self._zoom)))
+            dh = max(1, int(round(fit.height() * self._zoom)))
         self._display_rect = (
-            int(round(self._offset[0])), int(round(self._offset[1])),
-            scaled.width(), scaled.height(),
+            int(round(self._offset[0])), int(round(self._offset[1])), dw, dh,
         )
         self._clamp_offset()
-        self._scaled_pixmap = scaled  # 记住缩放后的图，叠加绘制必须基于它
-        self._rescale_compare()
-        # 不要在 _rescale 里调 _refresh_display，避免重复缩放；
-        # 有叠加内容时由 set_image/set_mask 等显式触发
-        self.setPixmap(scaled)
+        self._scaled_pixmap = None
+        self.update()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -500,47 +718,143 @@ class PhotoCanvas(QLabel):
         self._refresh_display()
 
     def _refresh_display(self):
-        """在缩放后的图上叠加蒙版/裁剪框。画布尺寸 = 控件尺寸，
-        图片贴在 (dx,dy)，所有叠加坐标都是屏幕坐标，避免错位。"""
-        if self._scaled_pixmap is None or self._display_rect is None:
+        """请求重绘画布（背景、图片、蒙版/裁剪框等叠加层都在 paintEvent 里按视口画）。"""
+        self._update_navigator()
+        self.update()
+        self.viewChanged.emit()
+
+    def _fit_pixmap(self, pixmap, cache_attr, key_attr):
+        """适应窗口时按设备像素预缩小图片（高质量重采样，高 DPI 也清晰）。"""
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        dx, dy, dw, dh = self._display_rect
+        key = (dw, dh, round(dpr, 3), id(pixmap))
+        cache = getattr(self, cache_attr, None)
+        if cache is not None and getattr(self, key_attr, None) == key:
+            return cache
+        tw = max(1, int(round(dw * dpr)))
+        th = max(1, int(round(dh * dpr)))
+        cache = pixmap.scaled(tw, th, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        cache.setDevicePixelRatio(dpr)
+        setattr(self, cache_attr, cache)
+        setattr(self, key_attr, key)
+        return cache
+
+    def _paint_photo(self, painter, pixmap, cache_attr, key_attr):
+        """把图片画到当前视口：只绘制可见区域，按物理像素重采样。"""
+        if pixmap is None or self._display_rect is None:
             return
         dx, dy, dw, dh = self._display_rect
-        # 画布大小的底图，深色背景（图片外的留白）
-        base = QPixmap(self.size())
-        base.fill(QColor("#2b2b2b"))
-        painter = QPainter(base)
-        painter.drawPixmap(dx, dy, self._scaled_pixmap)
+        vx0 = max(0, dx)
+        vy0 = max(0, dy)
+        vx1 = min(self.width(), dx + dw)
+        vy1 = min(self.height(), dy + dh)
+        if vx1 <= vx0 or vy1 <= vy0:
+            return
+        if self._zoom <= 1.001:
+            cache = self._fit_pixmap(pixmap, cache_attr, key_attr)
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+            painter.drawPixmap(QPointF(dx, dy), cache)
+            return
+        iw, ih = pixmap.width(), pixmap.height()
+        sx0 = (vx0 - dx) * iw / dw
+        sx1 = (vx1 - dx) * iw / dw
+        sy0 = (vy0 - dy) * ih / dh
+        sy1 = (vy1 - dy) * ih / dh
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        device_scale = (dw / max(1, iw)) * dpr
+        # 放大到约 2.5 倍以上时按最近邻显示像素颗粒（类似 LR 的高倍检视），
+        # 中低倍率用平滑插值，避免锯齿。
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, device_scale < 2.5)
+        painter.drawPixmap(
+            QRectF(vx0, vy0, vx1 - vx0, vy1 - vy0),
+            pixmap,
+            QRectF(sx0, sy0, sx1 - sx0, sy1 - sy0),
+        )
 
+    def _paint_detail(self, painter, dx, dy, dw, dh):
+        """把高分辨率细节层画到底图的对应区域（只画视口可见部分）。"""
+        if self._detail_pixmap is None or self._detail_src_rect is None:
+            return
+        iw, ih = self._image_size
+        x0, y0, x1, y1 = self._detail_src_rect
+        if x1 <= x0 or y1 <= y0:
+            return
+        sx0 = dx + x0 / iw * dw
+        sy0 = dy + y0 / ih * dh
+        sx1 = dx + x1 / iw * dw
+        sy1 = dy + y1 / ih * dh
+        tx0 = max(0.0, sx0)
+        ty0 = max(0.0, sy0)
+        tx1 = min(float(self.width()), sx1)
+        ty1 = min(float(self.height()), sy1)
+        # 裁剪到图片显示范围
+        tx0 = max(tx0, float(dx)); ty0 = max(ty0, float(dy))
+        tx1 = min(tx1, float(dx + dw)); ty1 = min(ty1, float(dy + dh))
+        if tx1 <= tx0 or ty1 <= ty0:
+            return
+        pw, ph = self._detail_pixmap.width(), self._detail_pixmap.height()
+        u0 = (tx0 - sx0) / (sx1 - sx0) * pw
+        u1 = (tx1 - sx0) / (sx1 - sx0) * pw
+        v0 = (ty0 - sy0) / (sy1 - sy0) * ph
+        v1 = (ty1 - sy0) / (sy1 - sy0) * ph
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        device_scale = (sx1 - sx0) * dpr / max(1.0, pw)
+        painter.setRenderHint(QPainter.SmoothPixmapTransform, device_scale < 2.5)
+        painter.drawPixmap(
+            QRectF(tx0, ty0, tx1 - tx0, ty1 - ty0),
+            self._detail_pixmap,
+            QRectF(u0, v0, u1 - u0, v1 - v0),
+        )
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#2b2b2b"))
+        if self._pixmap is None or self._display_rect is None:
+            painter.end()
+            return
+        self._paint_photo(painter, self._pixmap, "_fit_cache", "_fit_cache_key")
+
+        dx, dy, dw, dh = self._display_rect
+        self._paint_detail(painter, dx, dy, dw, dh)
         # 前后对比：分割线左侧改画原图，右侧保持当前调整结果
-        if self._split_enabled and self._compare_scaled is not None:
+        if self._split_enabled and self._compare_pixmap is not None:
             split_x = dx + dw * self._split_ratio
             painter.save()
-            painter.setClipRect(QRect(dx, dy, max(0, int(split_x - dx)), dh))
-            painter.drawPixmap(dx, dy, self._compare_scaled)
+            painter.setClipRect(QRectF(dx, dy, max(0.0, split_x - dx), dh))
+            self._paint_photo(
+                painter, self._compare_pixmap,
+                "_compare_fit_cache", "_compare_fit_cache_key",
+            )
             painter.restore()
             painter.setPen(QPen(QColor(255, 255, 255, 230), 2))
-            painter.drawLine(int(split_x), dy, int(split_x), dy + dh)
+            painter.drawLine(QPointF(split_x, dy), QPointF(split_x, dy + dh))
             painter.setPen(Qt.NoPen)
             painter.setBrush(QBrush(QColor(255, 255, 255, 230)))
-            mid_y = dy + dh // 2
-            painter.drawEllipse(QRect(int(split_x) - 7, mid_y - 7, 14, 14))
+            painter.drawEllipse(QPointF(split_x, dy + dh / 2.0), 7.0, 7.0)
 
-        # 蒙版叠加：按蒙版自身尺寸换算到屏幕（低清预览时尺寸与显示图不同）
+        self._paint_overlays(painter, dx, dy, dw, dh)
+        painter.end()
+
+    def _paint_overlays(self, painter, dx, dy, dw, dh):
+        """在图片上叠加蒙版、套索、引导线、焦点标记与裁剪框（屏幕坐标）。"""
+        # 蒙版叠加：把蒙版降采样成一张半透明 RGBA 图一次贴上去，
+        # 不再逐格 drawRect（以前最多要画 9 万次，放大/拖动时会卡）
         if self._show_mask and self._mask is not None:
             mh, mw = self._mask.shape
-            msx, msy = dw / mw, dh / mh
-            step = max(1, int(mw / 300))
-            for py in range(0, mh, step):
-                for px in range(0, mw, step):
-                    v = float(self._mask[py, px])
-                    if v < 0.05:
-                        continue
-                    painter.setPen(Qt.NoPen)
-                    painter.setBrush(QBrush(QColor(255, 60, 60, int(v * 110))))
-                    painter.drawRect(
-                        int(dx + px * msx), int(dy + py * msy),
-                        int(np.ceil(step * msx)) + 1, int(np.ceil(step * msy)) + 1,
-                    )
+            step = max(1, int(max(mw, mh) / 300))
+            sub = np.clip(self._mask[::step, ::step], 0.0, 1.0)
+            rgba = np.empty(sub.shape + (4,), dtype=np.uint8)
+            rgba[:, :, 0] = 255
+            rgba[:, :, 1] = 60
+            rgba[:, :, 2] = 60
+            rgba[:, :, 3] = (sub * 110.0).astype(np.uint8)
+            rgba = np.ascontiguousarray(rgba)
+            sh, sw = rgba.shape[:2]
+            overlay = QImage(
+                rgba.data, sw, sh, 4 * sw, QImage.Format_RGBA8888,
+            )
+            painter.setRenderHint(QPainter.SmoothPixmapTransform, False)
+            painter.drawImage(QRectF(dx, dy, dw, dh), overlay)
 
         # 套索拖动中的轮廓预览（虚线闭合路径）
         if self._lasso_points and len(self._lasso_points) >= 2 and self._image_size:
@@ -552,6 +866,84 @@ class PhotoCanvas(QLabel):
             for i in range(len(points) - 1):
                 painter.drawLine(points[i], points[i + 1])
             painter.drawLine(points[-1], points[0])
+
+        # Upright 引导线（已画的 + 正在拖的）
+        if self._guides or self._guide_start is not None:
+            iw, ih = self._image_size
+            sx, sy = dw / max(1, iw), dh / max(1, ih)
+
+            def to_screen(px, py):
+                return QPointF(dx + px * sx, dy + py * sy)
+
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            for gx0, gy0, gx1, gy1 in self._guides:
+                a = to_screen(gx0, gy0)
+                b = to_screen(gx1, gy1)
+                painter.setPen(QPen(QColor(255, 205, 70, 235), 2.2))
+                painter.drawLine(a, b)
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QBrush(QColor(255, 205, 70, 235)))
+                for pt in (a, b):
+                    painter.drawEllipse(pt, 4.0, 4.0)
+            if self._guide_start is not None and self._guide_current is not None:
+                a = to_screen(*self._guide_start)
+                b = to_screen(*self._guide_current)
+                painter.setPen(QPen(QColor(255, 205, 70, 235), 2.0, Qt.DashLine))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawLine(a, b)
+
+        # 镜头模糊的焦点标记：白圈 + 十字准星（黑色描边，亮暗背景都看得清）
+        if self._focus_point is not None and self._image_size is not None:
+            iw, ih = self._image_size
+            sx, sy = dw / max(1, iw), dh / max(1, ih)
+            fx = dx + self._focus_point[0] * sx
+            fy = dy + self._focus_point[1] * sy
+            center = QPointF(fx, fy)
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setBrush(Qt.NoBrush)
+            painter.setPen(QPen(QColor(0, 0, 0, 180), 4.2))
+            painter.drawEllipse(center, 10.0, 10.0)
+            painter.setPen(QPen(QColor(255, 255, 255, 245), 2.0))
+            painter.drawEllipse(center, 10.0, 10.0)
+            for color, width in ((QColor(0, 0, 0, 170), 3.6), (QColor(255, 255, 255, 240), 1.8)):
+                painter.setPen(QPen(color, width))
+                painter.drawLine(QPointF(fx - 16, fy), QPointF(fx - 5, fy))
+                painter.drawLine(QPointF(fx + 5, fy), QPointF(fx + 16, fy))
+                painter.drawLine(QPointF(fx, fy - 16), QPointF(fx, fy - 5))
+                painter.drawLine(QPointF(fx, fy + 5), QPointF(fx, fy + 16))
+
+        # 仿制图章：画笔圆环 + 取样点标记（天蓝十字）
+        if self._tool == self.TOOL_CLONE and self._image_size is not None:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            if self._clone_cursor is not None:
+                cu, cv = self._clone_cursor
+                cx, cy = dx + cu * dw, dy + cv * dh
+                r = max(2.5, self._clone_radius_norm * dw)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(0, 0, 0, 190), 3.0))
+                painter.drawEllipse(QPointF(cx, cy), r, r)
+                painter.setPen(QPen(QColor(255, 255, 255, 240), 1.4))
+                painter.drawEllipse(QPointF(cx, cy), r, r)
+                painter.setPen(QPen(QColor(255, 255, 255, 220), 1.2))
+                painter.drawLine(QPointF(cx - 4, cy), QPointF(cx + 4, cy))
+                painter.drawLine(QPointF(cx, cy - 4), QPointF(cx, cy + 4))
+            if self._clone_source is not None:
+                su, sv = self._clone_source
+                if (self._clone_dragging and self._clone_live_offset is not None
+                        and self._clone_cursor is not None):
+                    su = self._clone_cursor[0] + self._clone_live_offset[0]
+                    sv = self._clone_cursor[1] + self._clone_live_offset[1]
+                px, py = dx + su * dw, dy + sv * dh
+                ring = QColor(56, 189, 248, 240)
+                painter.setBrush(Qt.NoBrush)
+                painter.setPen(QPen(QColor(0, 0, 0, 170), 3.6))
+                painter.drawLine(QPointF(px - 10, py), QPointF(px + 10, py))
+                painter.drawLine(QPointF(px, py - 10), QPointF(px, py + 10))
+                painter.drawEllipse(QPointF(px, py), 9.0, 9.0)
+                painter.setPen(QPen(ring, 1.8))
+                painter.drawLine(QPointF(px - 10, py), QPointF(px + 10, py))
+                painter.drawLine(QPointF(px, py - 10), QPointF(px, py + 10))
+                painter.drawEllipse(QPointF(px, py), 9.0, 9.0)
 
         # 裁剪框：外部压暗 + 框线 + 三分线（坐标相对显示图）
         if self._crop_mode and self._crop_box is not None:
@@ -577,11 +969,20 @@ class PhotoCanvas(QLabel):
                 painter.drawLine(hx - 6, hy, hx + 6, hy)
                 painter.drawLine(hx, hy - 6, hx, hy + 6)
 
-        painter.end()
-        self.setPixmap(base)
-        self._update_navigator()
-
     # ---------- 坐标换算 ----------
+
+    def _norm_from_widget(self, widget_pos, clamp=False):
+        """控件坐标 → 显示图归一化坐标 (0~1)；不在图上且不 clamp 时返回 None。"""
+        if self._display_rect is None:
+            return None
+        dx, dy, dw, dh = self._display_rect
+        u = (widget_pos.x() - dx) / max(1.0, float(dw))
+        v = (widget_pos.y() - dy) / max(1.0, float(dh))
+        if clamp:
+            return (min(1.0, max(0.0, u)), min(1.0, max(0.0, v)))
+        if 0.0 <= u <= 1.0 and 0.0 <= v <= 1.0:
+            return (u, v)
+        return None
 
     def _to_image_pos(self, widget_pos):
         if self._display_rect is None or self._image_size is None:
@@ -601,7 +1002,22 @@ class PhotoCanvas(QLabel):
     def mousePressEvent(self, event):
         if self._image_size is None:
             return
+        if event.button() == Qt.MiddleButton:
+            # 鼠标中键拖动平移：仿制图章等工具下也能直接挪画面，不用切回鼠标模式
+            if self._display_rect is None:
+                return
+            self._mid_panning = True
+            self._mid_pan_start = (event.position().x(), event.position().y())
+            self.setCursor(Qt.ClosedHandCursor)
+            return
         if event.button() != Qt.LeftButton:
+            return
+
+        # 对比滑杆手柄优先于所有工具：鼠标模式（TOOL_ZOOM）在适应窗口时会提前返回、
+        # 放大后又会先进入平移，之前手柄在竖屏/适应窗口下根本拖不动
+        if self._split_handle_hit(event.position().x(), event.position().y()):
+            self._split_dragging = True
+            self.setCursor(Qt.SizeHorCursor)
             return
 
         # 自由缩放模式：拖动只平移画面，绝不进入 AI 选区/画笔/裁剪
@@ -617,13 +1033,6 @@ class PhotoCanvas(QLabel):
         if pos is None:
             return
 
-        # 对比滑杆的手柄优先于蒙版/裁剪工具
-        if self._split_enabled:
-            handle_x = self._split_handle_x()
-            if handle_x is not None and abs(event.position().x() - handle_x) <= 12:
-                self._split_dragging = True
-                return
-
         if self._crop_mode:
             handle = self._hit_handle(pos)
             if handle is None:
@@ -634,6 +1043,36 @@ class PhotoCanvas(QLabel):
             return
 
         if self._tool == self.TOOL_NONE:
+            return
+        if self._tool == self.TOOL_FOCUS:
+            self.focusPicked.emit(float(pos[0]), float(pos[1]))
+            return
+        if self._tool == self.TOOL_GUIDE:
+            self._dragging = True
+            self._guide_start = (float(pos[0]), float(pos[1]))
+            self._guide_current = self._guide_start
+            self._refresh_display()
+            return
+        if self._tool == self.TOOL_CLONE:
+            norm = self._norm_from_widget(event.position(), clamp=True)
+            if norm is None:
+                return
+            u, v = norm
+            self._clone_cursor = norm
+            if event.modifiers() & Qt.AltModifier:
+                # Alt+点击：设置取样点，不落笔
+                self.cloneSourcePicked.emit(u, v)
+                self._refresh_display()
+                return
+            if self._clone_source is None:
+                self.cloneNeedsSource.emit()
+                self._refresh_display()
+                return
+            self._clone_dragging = True
+            self._dragging = True
+            self._clone_live_offset = None
+            self.cloneStrokeStarted.emit(u, v)
+            self._refresh_display()
             return
         if self._tool == self.TOOL_AI:
             # 单击=AI 选点；按住拖动=在 AI 蒙版上画笔微调。
@@ -657,6 +1096,15 @@ class PhotoCanvas(QLabel):
         if self._image_size is None:
             return
 
+        if self._mid_panning and self._mid_pan_start is not None:
+            dx = event.position().x() - self._mid_pan_start[0]
+            dy = event.position().y() - self._mid_pan_start[1]
+            self._offset = (self._offset[0] + dx, self._offset[1] + dy)
+            self._mid_pan_start = (event.position().x(), event.position().y())
+            self._clamp_offset()
+            self._refresh_display()
+            return
+
         if self._tool == self.TOOL_ZOOM and self._pan_dragging:
             dx = event.position().x() - self._pan_start[0]
             dy = event.position().y() - self._pan_start[1]
@@ -673,11 +1121,28 @@ class PhotoCanvas(QLabel):
             self._refresh_display()
             return
         if self._split_enabled:
-            handle_x = self._split_handle_x()
-            if handle_x is not None and abs(event.position().x() - handle_x) <= 12:
+            if self._split_handle_hit(event.position().x(), event.position().y()):
                 self.setCursor(Qt.SizeHorCursor)
-            elif not self._crop_mode and self._tool == self.TOOL_NONE:
-                self.setCursor(Qt.ArrowCursor)
+            elif not self._crop_mode:
+                if self._tool == self.TOOL_ZOOM:
+                    self.setCursor(Qt.OpenHandCursor)
+                elif self._tool == self.TOOL_NONE:
+                    self.setCursor(Qt.ArrowCursor)
+
+        if self._tool == self.TOOL_CLONE:
+            if self._clone_dragging:
+                norm = self._norm_from_widget(event.position(), clamp=True)
+                if norm is not None:
+                    self._clone_cursor = norm
+                    self.cloneStrokeMoved.emit(norm[0], norm[1])
+                    self._refresh_display()
+            else:
+                norm = self._norm_from_widget(event.position(), clamp=False)
+                changed = norm != self._clone_cursor
+                self._clone_cursor = norm
+                if changed:
+                    self._refresh_display()
+            return
 
         pos = self._to_image_pos(event.position())
         if pos is None:
@@ -726,6 +1191,10 @@ class PhotoCanvas(QLabel):
 
         if not self._dragging:
             return
+        if self._tool == self.TOOL_GUIDE:
+            self._guide_current = (float(pos[0]), float(pos[1]))
+            self._refresh_display()
+            return
         if self._tool == self.TOOL_LASSO:
             # 套索：记录拖动轨迹，仅画轮廓预览，松开时一次性填充成蒙版
             if not self._lasso_points:
@@ -744,17 +1213,52 @@ class PhotoCanvas(QLabel):
         self.maskChanged.emit()
 
     def mouseReleaseEvent(self, event):
+        if self._mid_panning:
+            self._mid_panning = False
+            self._mid_pan_start = None
+            if self._tool == self.TOOL_ZOOM:
+                self.setCursor(Qt.OpenHandCursor)
+            elif self._tool != self.TOOL_NONE and not self._crop_mode:
+                self.setCursor(Qt.CrossCursor)
+            return
+        if self._split_dragging:
+            self._split_dragging = False
+            if self._tool == self.TOOL_ZOOM:
+                self.setCursor(Qt.OpenHandCursor)
+            return
+        if self._tool == self.TOOL_CLONE:
+            if self._clone_dragging:
+                self._clone_dragging = False
+                self._dragging = False
+                self._clone_live_offset = None
+                self.cloneStrokeFinished.emit()
+                self._refresh_display()
+            return
         if self._tool == self.TOOL_ZOOM and self._pan_dragging:
             self._pan_dragging = False
             self._pan_start = None
             self.setCursor(Qt.OpenHandCursor)
             return
-        if self._split_dragging:
-            self._split_dragging = False
-            return
         if self._crop_mode:
             self._crop_drag = None
             self._dragging = False
+            return
+
+        if self._tool == self.TOOL_GUIDE:
+            start = self._guide_start
+            pos = self._to_image_pos(event.position())
+            if pos is not None:
+                end = (float(pos[0]), float(pos[1]))
+            else:
+                end = self._guide_current
+            self._guide_start = None
+            self._guide_current = None
+            self._dragging = False
+            self._refresh_display()
+            if start is not None and end is not None:
+                length = math.hypot(end[0] - start[0], end[1] - start[1])
+                if length >= 8.0:
+                    self.guideDrawn.emit(start[0], start[1], end[0], end[1])
             return
 
         if self._tool == self.TOOL_AI:
@@ -806,6 +1310,13 @@ class PhotoCanvas(QLabel):
             return
         self.zoom_at(1.15 if delta > 0 else 1.0 / 1.15, event.position())
         event.accept()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        if (self._tool == self.TOOL_CLONE and self._clone_cursor is not None
+                and not self._clone_dragging):
+            self._clone_cursor = None
+            self.update()
 
     def mouseDoubleClickEvent(self, event):
         """自由缩放模式下双击：适应窗口 ↔ 2×，快速来回切换。"""

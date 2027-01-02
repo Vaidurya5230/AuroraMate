@@ -80,6 +80,8 @@ def make_portable_zip(dist_dir: Path, out_zip: Path) -> Path:
     for name in ("splash.png", "app_icon.png", "brand.json"):
         if not (resources / name).is_file():
             raise FileNotFoundError(f"资源未打包：{resources / name}")
+    if not (resources / "lensfun").is_dir() or not list((resources / "lensfun").glob("*.xml")):
+        raise FileNotFoundError(f"内置镜头库未打包：{resources / 'lensfun'}")
     out_zip.parent.mkdir(parents=True, exist_ok=True)
     count = 0
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -349,7 +351,9 @@ def main(argv=None) -> int:
             print(f"[提示] 未找到说明文件 {notes_path}，使用简短说明")
         title = f"AuroraMate v{target_version}"
         release = create_or_get_release(args.repo, f"v{target_version}", title, body, token)
-        for path in existing:
+        # 校验清单也一并上传，方便下载后核对安装包/便携版的 SHA-256
+        upload_files = existing + ([checksum_file] if checksum_file.is_file() else [])
+        for path in upload_files:
             print(f"[上传] {path.name} ...")
             asset = upload_release_asset(release, token, path)
             url = asset.get("browser_download_url", "")

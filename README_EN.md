@@ -4,52 +4,56 @@
 
 [中文](README.md)
 
-A lightweight desktop photo editor written in Python, covering Lightroom-style core workflows: global color grading, histogram, and local mask adjustments. Windows support for now.
+A lightweight desktop photo editor written in Python — just for fun, with a small feature set: global color grading, histogram, and local mask adjustments.  
+Windows support for now.
 
 ---
 
+## What's new in v0.7
+
+- **Built-in lens database**: ships ~1500 lensfun profiles; opening a photo auto-matches the lens / focal length / aperture from EXIF and corrects distortion and vignetting without any profile file. You can also pick a lens manually or import `.lcp` / lensfun `.xml` in the Effects tab
+- **Upright perspective correction**: the Crop tab offers Auto / Level / Vertical / Full / Guided modes plus manual sliders, auto-zooms to fill the frame without black borders; undoable and stored in recipes
+- **Lens blur (depth-of-field blur)**: depth-layered blur in the Effects tab with bokeh shapes, highlight boost, click-to-focus and a depth-map view; the AI depth model is downloaded via "One-click install AI" and falls back to a simple estimate when not installed
+- **Clone stamp**: the Retouch tab on the right — Alt+click to set the source, drag to paint; brush size / hardness / opacity / aligned are adjustable; every stroke is an undoable history step and works with lens correction and Upright
+- **Preview performance & zoomed inspection overhaul**: cached geometry correction, background rendering for large photos, viewport-based canvas painting with HiDPI support; when zoomed in, original-resolution detail is rendered in the background for the viewport, 1:1 matches original pixels, and wheel zoom is capped at 20000%
+- **Fixes**: RAW highlights no longer turn black; Hold for Original and the left side of the split slider now show the untouched image as opened; the split slider now drags properly in portrait orientation and mouse mode
+
+Full details in the [v0.7 release notes](installer/RELEASE_NOTES_v0.7.md).
+
 ## Features
 
-- **RAW support**: open camera RAW directly (Canon CR2/CR3, Nikon NEF, Sony ARW, DNG and 800+ formats) with 16-bit linear decoding and ACES filmic tone mapping; white balance, exposure compensation, highlight recovery, film curve and demosaic algorithm (AHD / DCB / AMaZE / VCD / PPG / linear) live at the top of the Adjust panel (only shown for RAW files) and are undoable/redoable
-- **One-click white balance**: estimates RGB gains from pixels that should be neutral and corrects color casts in one click; works on JPEG and RAW, while the underlying RAW white-balance mode stays independently adjustable. Undoable
-- **Global adjustments**: the "Basic" group contains brightness, contrast, saturation, temperature, sharpness, clarity and dehaze in that order. Temperature shows a live Kelvin readout (0 = 5500K, -100 = 2500K, +100 = 12000K); clarity boosts mid-frequency local contrast without amplifying color noise, and dehaze uses a dark-channel prior to recover washed-out contrast
-- **Curves & levels**: RGB master curve plus red/green/blue channel curves with draggable control points over a live histogram; levels with input black/white, midtone gamma and output black/white. Everything is stored in history and presets, and is undoable
-- **Auto tone**: placed right below one-click white balance and above Basic; estimates black/white points, gamma and a mild color-cast correction in one click, saved as undoable parameters
-- **Wheel-safe sliders**: sliders ignore the mouse wheel until you click or drag them, so scrolling the panel never changes a value by accident; clicking elsewhere disarms them
-- **HSL color mixing**: eight hue ranges (red/orange/yellow/green/aqua/blue/purple/magenta), each with hue, saturation and luminance sliders; neighboring hues blend smoothly and neutrals are untouched
-- **Color recipes**: save the full parameter set (global/tones/HSL/curves/levels/clarity/dehaze/auto tone/white balance/local/filter/effects/RAW) as a JSON file in Documents/AuroraMate/Presets; apply any recipe from a dropdown, undoable; pair with batch export for a one-click workflow
-- **Before/after slider**: drag the divider on the canvas — original on the left, edited on the right; the hold-to-compare button remains available
-- **Film presets**: 13 looks — 5 spektrafilm simulations plus 8 procedurally generated styles (cool cinema, teal-orange, faded film, B&W high contrast, tungsten warm, soft matte, linen retro, blue night). Strength is adjustable and presets stack with other edits. A red/blue-axis sanity check flags broken `.cube` files in the UI. On first run presets are copied to Documents/AuroraMate/LUTs; new versions add missing files without overwriting your edits
-- **Vignette & film grain**: the Effects tab offers vignette strength/radius/softness and grain strength/size/colorization. The vignette is normalized by the image diagonal so any aspect ratio stays natural; grain is luminance-weighted, RGB-correlated and seed-locked, so the preview and full-resolution export share the exact same pattern
-- **Histogram**: live RGB histogram split into five draggable zones — Blacks / Shadows / Midtones / Highlights / Whites (Lightroom-style); drag up or down inside a zone to adjust that tonal range. Display curves are Gaussian-smoothed, lightly smoothed in log space, resampled to pixel resolution and antialiased so tonal adjustments never produce comb-like jaggies (the curve editor background is a smooth area chart too). All five values are stored in history and presets, and legacy three-zone presets migrate automatically
-- **Local adjustments & multiple masks**: linear gradient, radial gradient, brush and lasso masks (lasso shows a dashed outline while dragging and closes the polygon with a slight feather on release; erase by dragging in Subtract mode); every mask layer keeps its own brightness, contrast, saturation, temperature and sharpness. Multiple masks can coexist and are managed in the Mask list (visibility checkbox, switch active layer, new / rename / delete); undo/redo and export apply every visible mask
-- **Mask mode switch**: a selector at the top of the Mask tab switches between Mask / AI selection / Mouse (the default). Leaving the Mask tab falls back to Mouse (drag to pan, wheel to zoom) so a mask brush cursor never lingers on other tabs
-- **One-click AI install**: the new "AI runtime" box at the top of the "AI" tab has a "One-click install AI" button. Installed/portable builds download onnxruntime and the three models right inside the app (stored under `%LOCALAPPDATA%\AuroraMate\ai`, never in the install folder) with a progress bar, cancel button and HTTP Range resume; from source it opens a console running `tools/setup_ai.py` (or double-click `一键启用 AI.bat`), installing GPU/CPU inference dependencies and downloading + verifying the LaMa, Real-ESRGAN and SCUNet models. Failed GPU inference falls back to CPU once and shows actionable Chinese guidance; see `ai/README.md`. If you prefer not to install Python/uv, download the standalone `AuroraMate_AI_Models.exe` from Releases, double-click it, pick the `ai/models` folder and it will download and verify all three models
-- **AI selection (experimental)**: click an object to auto-select it (powered by SAM), with New selection / Mask overlay / Subtract from mask modes (Mask overlay is the default; New selection creates a new mask layer); drag to paint into the selection, Shift+drag to erase; in subtract mode dragging erases like an eraser, then apply local adjustments directly. Also includes one-click sky / person selection
-- **AI removal (experimental)**: erase whatever the mask covers with LaMa and rebuild the surrounding texture. Inference runs in a background thread, is undoable, and the cleaned image participates in single and batch export. The model and onnxruntime are not shipped in the installer; use "One-click install AI" in the AI tab; see `ai/README.md` for setup and limitations
-- **AI super-resolution (experimental)**: a new "AI" tab on the right uses Real-ESRGAN x4plus to export the fully adjusted image at 2× / 4×. Tiled inference with feathered seams, GPU preferred, background thread. The model and onnxruntime are not shipped in the installer; use "One-click install AI" in the AI tab; see `ai/README.md`
-- **AI outpainting (experimental)**: the "AI" tab can extend every side of the canvas by 10% / 20% / 30% and let LaMa fill the new area. The original center and existing mask stay in place; the expanded image becomes the new base and is recorded in history, so Ctrl+Z undoes it. It reuses the AI removal model with no extra download; the model and onnxruntime are not shipped in the installer; use "One-click install AI" in the AI tab, see `ai/README.md` for limits
-- **AI denoising (experimental)**: the "AI" tab runs SCUNet (MIT) disabled by default (strength 0%); clicking "AI denoise" automatically sets the recommended 50%, or you can preset any value in 0~100%. It removes high-ISO noise and grain. The result becomes the new base and is recorded in history (Ctrl+Z undoes it). Very large photos are denoised via a noise residual computed at reduced scale so original detail is preserved; denoising, super-resolution and outpainting are mutually exclusive to avoid GPU contention
-- **Canvas free zoom & pan**: the mouse wheel always zooms around the cursor in any mode, no Ctrl needed. Turn on "Free zoom" above the canvas for drag-to-pan and double-click to switch between fit and 2×; `+` / `-` keys also zoom. Free zoom is exclusive with the mask tools, so clicks never trigger AI selection and drags never paint a mask while it is active
-- **Non-destructive editing**: original never modified; all edits are reversible
-- **Undo & redo**: Ctrl+Z / Ctrl+Y, with a visual history step list showing relative deltas such as "Temperature +650 K", "Exposure +0.7 EV", "Saturation -5%" and "Contrast +10%". History is capped at 40 steps and 512 MB total; dropping old steps releases full-resolution image references and masks, preventing memory growth during repeated large-image AI operations
-- **Resizable three-column layout**: both the left panel (navigator + history) and the right panel (feature tabs) have draggable splitters — left 190~360 px, right 280~560 px — and the widths are remembered. The right panel's default width is computed from the cards' natural widths so every card fits at launch without horizontal scrolling (cards and buttons were also slimmed down)
-- **Canvas navigator**: always docked at the top of the left panel above History, showing a thumbnail with a live viewport box; click or drag it to jump around the image
-- **Crop & transforms**: preset ratios (1:1, 16:9, 9:16, 4:3, etc.), custom ratio, rotatable crop box, draggable adjustment; plus rotate left/right 90°, rotate 180° and flip horizontal, with the mask transformed in sync and fully undoable
-- **Export**: adjustable JPEG quality, optional 16-bit PNG / TIFF output, EXIF preservation (orientation normalized to 1), max long-edge scaling, and an embedded sRGB ICC profile in every export; File → Batch Export applies current edits to a whole folder in a background thread with progress and cancel, and asks whether to overwrite existing files or auto-number them (`name_aurora_1.jpg`)
-- **EXIF orientation & ICC color management**: photos are auto-rotated from their EXIF orientation on open; images tagged with a non-sRGB ICC profile (Adobe RGB / Display P3) are converted to sRGB via LittleCMS before editing and export, and exports embed an sRGB ICC profile so browsers and viewers never guess the color space; exported files normalize the orientation tag to 1 to prevent double rotation
-- **Render pipeline**: a pure-function pipeline shared by preview, single export and background batch export; levels and RGB channel curves are merged into one 3×256 lookup table applied once with an LRU cache (pixel-identical to layer-by-layer application), making slider dragging faster
-- **Ergonomics**: restores last window geometry, left/right panel widths and active tab on launch; File → Recent Files remembers the last 8 files; drag & drop images or RAW files onto the window to open them; closing with unsaved edits asks Save / Discard / Cancel (closing is blocked while a batch export runs)
-- **Shortcuts & parameter reuse**: hold Space for the original, `+` / `-` / `0` / `1` zoom in, zoom out, fit and 1:1; Edit menu copies/pastes adjustment parameters (Ctrl+Shift+C / Ctrl+Shift+V); recipes can be imported/exported as JSON; Help → Keyboard Shortcuts (F1) lists them all
-- **Troubleshooting & updates**: runtime log and uncaught exceptions go to `%LOCALAPPDATA%\AuroraMate\logs\auroramate.log` (Help → Open Log Folder); Help → Check for Updates queries GitHub Releases
-- **Tests**: 358 unittest regression tests under `tests/` (adjust/curves/levels/clarity/dehaze/auto tone/5-zone tone histogram/histogram smoothing/transforms/crop/mask/lasso/multi-mask layers/mode switch/histogram/LUT validation/HSL/white balance/vignette/grain/history labels and memory cap/export/16-bit export/background batch export/presets/EXIF orientation and ICC/RAW demosaic/merged tone LUT/AI removal/AI super-resolution/AI outpainting/AI denoising/AI install resume/AI fallback and setup/canvas zoom and navigator/three-column layout and settings/settings and drag & drop/unsaved prompt/shortcuts and recipe JSON round-trip/logging and update check/version sync/release script/build check), run `python -m unittest discover -s tests -v`
-- **Large image support**: preview-based editing with full-resolution export, smooth on 6000×4000 photos
+- **RAW support**: open camera RAW directly, 16-bit linear decoding + ACES filmic tone mapping; white balance, exposure compensation, highlight compression, film curve and demosaic algorithm are adjustable at the top of the Adjust tab, undoable/redoable
+- **One-click white balance**: click once in the Adjust tab to find areas that should be neutral gray, estimate RGB gains and correct color casts; works for JPEG and RAW, and the RAW white balance underneath can still be fine-tuned separately; undoable
+- **Curves & levels**: RGB master curve plus red/green/blue channel curves (drag to add/remove control points, live histogram behind); levels support input black/white points, midtone gamma and output black/white points; everything goes into history and recipes and is undoable
+- **Auto tone**: located below One-click White Balance and above Basic; one click estimates black/white points, gamma and a mild color-cast correction; parameters are saved and undoable
+- **HSL color mixing**: eight colors — red / orange / yellow / green / aqua / blue / purple / magenta — each with hue, saturation and luminance; neighboring colors blend smoothly and grays are unaffected
+- **Color recipes**: save the current full parameter set as JSON in Documents/AuroraMate/Presets; apply from a dropdown in one click, undoable; pair with batch export for a one-click workflow
+- **Before/after slider**: drag the vertical line in the middle of the canvas — the most original photo on the left, edited on the right; the Hold for Original button stays and shows the original image as opened
+- **Film presets**: 13 looks — 5 spektrafilm emulations + 8 procedurally generated AuroraMate styles; adjustable strength and stacks with other edits. Copied to Documents/AuroraMate/LUTs on first launch; new versions add missing files without overwriting your edits; add or remove `.cube` files freely and click Refresh to apply
+- **Vignette & film grain**: the Effects tab adjusts vignette strength / radius / softness and grain strength / size / colorization
+- **Lens correction**: built-in lensfun open-source lens database (~1500 lenses, all makers, CC BY-SA 3.0, see `resources/lensfun/README.md`); when a photo is opened, the lens model, focal length and aperture are matched from EXIF to correct radial distortion and lens vignetting, usable without any profile file; the top of the Effects tab also lets you pick a lens from the built-in list or import Adobe `.lcp` / lensfun `.xml` files
+- **Lens blur (depth-of-field blur)**: the Effects tab provides four sliders — Blur Amount / Focus Position / Focus Range / Highlight Boost — a bokeh shape, "Click the image to pick focus" and "Show depth map". When the AI depth model is available (Depth Anything V2 Small, downloaded via "One-click install AI", Apache-2.0) it follows the estimated depth; without AI it falls back to a simple estimate based on local detail and composition, so the feature works out of the box.
+- **Clone stamp**: the Retouch tab on the right enables the clone tool as soon as you open it: hold **Alt** and click the image to set the source point (sky-blue crosshair), then hold the left button and drag over the area to cover — the sampled region follows the brush with the same offset and the result is shown live; provides brush size, edge hardness, opacity and "Aligned" (reuse the same offset across strokes / restart from the source point each stroke)
+- **Histogram**: live RGB histogram split horizontally into five zones — Blacks / Shadows / Midtones / Highlights / Whites (Lightroom-style); hold and drag up or down in a zone to adjust that tonal range
+- **Local adjustments & multiple masks**: linear gradient, radial gradient, brush and lasso masks; each mask has its own local brightness / contrast / saturation / temperature / sharpness; multiple masks can coexist — in the Masks list, toggle visibility, switch the active mask, create / rename / delete; undo/redo and export apply all visible masks
+- **Mask mode switch**: at the top of the Mask tab you can switch between Mask / AI selection / Mouse, defaulting to Mouse (drag to pan, wheel to zoom); leaving the Mask tab returns to Mouse automatically, so no mask brush cursor lingers
+- **One-click AI install**: the "AI runtime" box at the top of the "AI" tab — click "One-click install AI": installed/portable builds download onnxruntime and four models in-app (to `%LOCALAPPDATA%\AuroraMate\ai`, never the install folder), with a progress bar, cancel and resume support; source builds open a console running `tools/setup_ai.py` (or double-click `一键启用 AI.bat`), installing GPU/CPU inference dependencies and downloading + verifying LaMa, Real-ESRGAN, SCUNet and the depth model (Depth Anything V2 Small); GPU inference failures fall back to CPU with Chinese troubleshooting guidance — see `ai/README.md`. Without Python/uv, download the standalone `AuroraMate_AI_Models.exe` from Releases, double-click it, pick the `ai/models` folder and it downloads and verifies all four models
+- **AI selection (experimental)**: click the image once to auto-select an object, with "New selection / Mask overlay / Subtract from mask" compose modes; drag to paint more, Shift+drag to erase, and dragging in subtract mode erases (eraser); then apply local adjustments. Also includes one-click sky / person selection
+- **AI removal (experimental)**: erase objects covered by the mask with LaMa and fill in from surrounding texture; background inference doesn't block the UI, undoable, and removal participates in single and batch export. The model and onnxruntime are not shipped with the installer; download on demand via "One-click install AI" in the AI tab; see `ai/README.md`
+- **AI super-resolution (experimental)**: the "AI" tab on the right uses Real-ESRGAN x4plus to upscale the graded image to 2× / 4× and export a new file; tiled feathered stitching, GPU preferred, background inference doesn't block the UI. The model and onnxruntime are not shipped with the installer; download via "One-click install AI" in the AI tab; see `ai/README.md`
+- **AI outpainting (experimental)**: the "AI" tab expands the canvas by 10% / 20% / 30% on each side and fills the new area with LaMa; the original center and existing mask positions stay unchanged; the expanded image becomes the new base and is recorded in history, undoable with Ctrl+Z. Shares the AI removal model, no extra download; the model and onnxruntime are not shipped with the installer; download via "One-click install AI" in the AI tab; limits in `ai/README.md`
+- **AI denoising (experimental)**: the "AI" tab uses SCUNet to remove high-ISO noise and grain; disabled by default, and clicking "AI denoise" automatically switches to the default 50%; the result becomes the new base and is recorded in history, undoable with Ctrl+Z. For very large images the noise residual is computed at a reduced size and added back to preserve original detail; mutually exclusive with super-resolution / outpainting to avoid competing for the GPU
+- **Crop & rotate/flip**: preset ratios, custom ratio, rotate crop box, drag to adjust; plus rotate left/right 90°, rotate 180° and flip horizontal
+- **Upright perspective correction**: the Crop tab provides six modes — Off / Auto / Level / Vertical / Full / Guided. **Auto** uses Sobel edges + Hough transform to find long near-horizontal/vertical lines and fits radial perspective to correct keystone and tilt; **Level** only levels tilt, **Vertical** only fixes converging verticals, **Full** fixes both vertical and horizontal perspective; **Guided** lets you drag guide lines along lines that should be horizontal or vertical (1–4 lines, at least 2 to take effect) and solves precisely from the guides. Four manual sliders: Vertical / Horizontal / Rotate / Zoom
+- **Export**: adjustable JPEG quality, PNG / TIFF with optional 16-bit output, preserve original EXIF (orientation tag normalized to 1), max long-edge scaling, sRGB ICC profile embedded in every export; File → Batch Export Folder applies the current grade to a whole folder in a background thread, cancelable with progress, and asks whether to overwrite or auto-number same-name files (`name_aurora_1.jpg`)
+- **EXIF orientation & ICC color management**: photos are oriented by EXIF on open; images with a non-sRGB ICC profile are converted to sRGB with LittleCMS before editing and export, and exports embed an sRGB ICC profile so browsers and viewers never guess the color space
+- **Shortcuts & parameter reuse**: hold Space to view the original; `+` / `-` / `0` / `1` zoom in, zoom out, fit and 1:1; the Edit menu supports copy/paste adjustment parameters (Ctrl+Shift+C / Ctrl+Shift+V); recipe groups can import/export JSON for sharing or backup; Help → Keyboard Shortcuts (F1) lists all shortcuts
 
 ## Quick start
 
-### Option 1: Use the release build (no Python needed)
+### Option 1: Download the release build (no Python needed)
 
-Download `AuroraMate_v0.6_Setup.exe` (installer) or `AuroraMate_v0.6_Windows.zip` (portable) from [Releases](../../releases).
+Download `AuroraMate_v0.7_Setup.exe` (installer) or `AuroraMate_v0.7_Windows.zip` (portable) from [Releases](../../releases).
 
 ### Option 2: Run from source
 
@@ -66,7 +70,7 @@ uv pip install --python .venv/Scripts/python.exe -r requirements.txt
 .venv/Scripts/python.exe main.py
 ```
 
-On Windows, double-click `run.vbs` to start **without a console window**. The old `run.bat` still works but flashes a console briefly.
+On Windows, double-click `run.vbs` to start.
 
 ### Optional: enable AI selection
 
@@ -88,6 +92,7 @@ app/                 UI layer
   preset_mixin.py      color recipe management mixin
   raw_mixin.py         RAW parameter interaction mixin
   extra_panel.py       curves / levels / transforms panel mixin
+  clone_panel.py       clone stamp panel & stroke interaction mixin
   ui_constants.py      shared UI constants
   export_worker.py     background batch export thread
   settings.py          QSettings memory, recent files and folders
@@ -103,8 +108,15 @@ engine/              engine layer (pure image processing, no UI)
   mask.py              mask generation & blending
   preview.py           large-image preview
   crop.py              crop ratio computation & execution
+  upright.py           Upright perspective correction (homography, auto line detection, guided solver, auto-fit zoom)
   lut.py               3D LUT filter engine (.cube parse + trilinear interpolation + axis validation)
   vignette.py          vignette (diagonal normalization + smoothstep)
+  lens.py              lens correction (Adobe .lcp / lensfun .xml parser, distortion + vignette)
+  lens_db.py           bundled lensfun library index and EXIF lens/focal matching
+  lens_blur.py         lens blur (depth-based bokeh: disk/polygon kernels, layered radius blend, highlight bokeh)
+  depth.py             depth estimation (Depth Anything V2 Small ONNX, heuristic fallback)
+  roi.py               zoomed-inspection ROI rendering (lens/Upright region processing, mask cropping)
+  clone_stamp.py       clone stamp (soft round brush, single-stroke coverage compositing, offset source sampling)
   grain.py             film grain (tileable noise + luminance weighting + fixed seed)
   raw.py               RAW linear engine (16-bit decode + exposure/WB + ACES tone mapping)
   presets.py           color recipe serialization & compatibility handling
@@ -124,7 +136,7 @@ tools/                developer tools
   version_sync.py      version single-source sync: VERSION → brand.json / README / iss
   check_build.py       build artifact checks (version / modules / size / launch smoke)
   release.py           one-command release: tests → build → installer → checksums → (optional) upload
-VERSION              single source of truth for the version (plain text, e.g. 0.6)
+VERSION              single source of truth for the version (plain text, e.g. 0.7)
 .github/workflows/   CI: Windows offscreen tests + PyInstaller build check
 samples/             helper scripts
 ```
@@ -149,3 +161,5 @@ Python 3.13 · PySide6 (Qt) · Pillow · NumPy · rawpy (LibRaw) · PyInstaller
 ## License
 
 This project is licensed under the [MIT License](LICENSE). You are free to use, modify, and distribute it commercially, provided you retain the copyright notice.
+
+The built-in lens database comes from [lensfun](https://github.com/lensfun/lensfun) and is licensed under CC BY-SA 3.0 (see `resources/lensfun/COPYING.CC_BY-SA_3.0` and `resources/lensfun/README.md`); the first 5 film LUTs come from spektrafilm (CC BY-SA 4.0, see `CREDITS.md`). The depth model used by Lens Blur is Depth Anything V2 Small (Apache-2.0), downloaded on demand by the in-app AI installer rather than bundled in the installer.

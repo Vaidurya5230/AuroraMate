@@ -1,10 +1,14 @@
-"""扩展调整参数的统一结构与归一化（曲线/色阶/清晰度/去雾/自动色调）。
+"""扩展调整参数的统一结构与归一化（曲线/色阶/清晰度/去雾/自动色调/镜头校正/Upright 透视/镜头模糊）。
 
 用纯字典表示，方便同时进历史步骤、调色配方和 JSON 文件；老版本没有该字段时
 一律按 DEFAULT_EXTRA 处理，保证向后兼容。
 """
 
 from __future__ import annotations
+
+from .lens import normalize_lens
+from .lens_blur import normalize_lens_blur
+from .upright import normalize_upright
 
 CHANNELS = ("master", "red", "green", "blue")
 IDENTITY_CURVE = [[0.0, 0.0], [1.0, 1.0]]
@@ -17,6 +21,9 @@ DEFAULT_EXTRA = {
     "clarity": 0,         # 0~100
     "dehaze": 0,          # 0~100
     "auto_tone": None,    # None 或 [black, white, gamma_ui, gain_r, gain_g, gain_b]
+    "lens": None,         # None 或镜头校正配置（系数 + 强度，见 engine.lens）
+    "upright": None,      # None 或 Upright 透视校正参数（见 engine.upright）
+    "lens_blur": None,    # None 或景深镜头模糊参数（见 engine.lens_blur）
 }
 
 
@@ -107,6 +114,9 @@ def normalize_extra(value) -> dict:
         "clarity": int(_clamp(data.get("clarity", 0), 0, 100, 0)),
         "dehaze": int(_clamp(data.get("dehaze", 0), 0, 100, 0)),
         "auto_tone": normalize_auto_tone(data.get("auto_tone")),
+        "lens": normalize_lens(data.get("lens")),
+        "upright": normalize_upright(data.get("upright")),
+        "lens_blur": normalize_lens_blur(data.get("lens_blur")),
     }
 
 
@@ -115,7 +125,8 @@ def is_identity_extra(extra) -> bool:
     e = normalize_extra(extra)
     return (e["curves"] is None and e["levels"] is None
             and e["clarity"] == 0 and e["dehaze"] == 0
-            and e["auto_tone"] is None)
+            and e["auto_tone"] is None and e["lens"] is None
+            and e["upright"] is None and e["lens_blur"] is None)
 
 
 def describe_extra(old, new) -> str:
@@ -132,4 +143,25 @@ def describe_extra(old, new) -> str:
         parts.append("曲线已调整" if b["curves"] is not None else "曲线已重置")
     if a["auto_tone"] != b["auto_tone"]:
         parts.append("自动色调" if b["auto_tone"] is not None else "清除自动色调")
+    if a["lens"] != b["lens"]:
+        if b["lens"] is None:
+            parts.append("清除镜头校正")
+        elif a["lens"] is None:
+            parts.append("导入镜头校正")
+        else:
+            parts.append("镜头校正已调整")
+    if a["upright"] != b["upright"]:
+        if b["upright"] is None:
+            parts.append("清除透视校正")
+        elif a["upright"] is None:
+            parts.append("透视校正")
+        else:
+            parts.append("透视校正已调整")
+    if a["lens_blur"] != b["lens_blur"]:
+        if b["lens_blur"] is None:
+            parts.append("清除镜头模糊")
+        elif a["lens_blur"] is None:
+            parts.append("镜头模糊")
+        else:
+            parts.append("镜头模糊已调整")
     return "，".join(parts)

@@ -1,6 +1,7 @@
 """主窗口（app 层）：界面组装与交互逻辑。"""
 
 import logging
+import math
 import os
 import shutil
 import sys
@@ -14,6 +15,7 @@ from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
@@ -34,7 +36,6 @@ from PySide6.QtWidgets import (
     QSplitter,
     QSpinBox,
     QTabWidget,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -54,9 +55,22 @@ from engine.extra import DEFAULT_EXTRA, normalize_extra
 from engine.grain import apply_grain_to_image
 from engine.hsl import HSL_CHANNELS, adjust_hsl, normalize_hsl_values
 from engine.image_io import load_rgb, read_exif, save_image
+from engine.lens import (
+    LensSelectionRequired,
+    exif_lens_hint,
+    exif_lens_info,
+    lens_summary,
+    parse_profile,
+)
 from engine.mask import apply_mask
-from engine.pipeline import apply_pipeline
+from engine.pipeline import (
+    apply_geometry,
+    apply_pipeline,
+    has_geometry,
+    strip_geometry,
+)
 from engine.preview import make_preview, needs_preview
+from engine.roi import crop_mask_layers
 from engine.vignette import apply_vignette_to_image
 from engine.white_balance import (
     apply_white_balance, describe_gains, estimate_white_balance, normalize_gains,
@@ -82,8 +96,16 @@ from .ui_constants import (
     ZERO_STATE,
 )
 from .app_log import log_dir
+from .clone_panel import CloneStampMixin
 from .extra_panel import ExtraPanelMixin
-from .ai_workers import InpaintWorker, OutpaintWorker, UpscaleWorker, ensure_ai_path as _ensure_ai_path
+from .ai_workers import (
+    DetailRegionWorker,
+    InpaintWorker,
+    OutpaintWorker,
+    PreviewRenderWorker,
+    UpscaleWorker,
+    ensure_ai_path as _ensure_ai_path,
+)
 from .adjust_slider import AdjustSlider, install_wheel_arm_guard
 from .canvas import PhotoCanvas
 from .export_worker import BatchExportWorker
@@ -140,7 +162,7 @@ def _format_change_delta(name, before, after, prefix=""):
 
 
 class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
-                  ExtraPanelMixin, AIPanelMixin, QMainWindow):
+                  ExtraPanelMixin, AIPanelMixin, CloneStampMixin, QMainWindow):
 
     def __init__(self):
         super().__init__()
@@ -150,12 +172,30 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._original = None       # 预览图（界面处理用，长边受限）
         self._original_fast = None  # 拖动时用的低清预览图（长边更小，保证流畅）
         self._original_full = None  # 原始全分辨率图（保存时用）
+        # 最原始的图 (full, preview, fast)：打开图片时的快照，仿制图章/AI 消除/降噪
+        # 只改当前底图，不改这里；裁剪/旋转/扩图时同步几何变化以保持尺寸对齐。
+        # 「按住看原图」与「对比滑杆」左侧显示的都是它。
+        self._pristine_ref = None
         self._source_path = None    # 当前图片路径（导出时读取原始 EXIF）
         self._current = None
         self._view_reset_pending = True  # 下次重绘时把画布缩放重置为适应窗口
         self._comparing = False
         self._split_compare_ref = None  # 对比滑杆左侧原图的引用，换图时才重建
         self._interacting = False   # 是否正在拖动（决定用低清还是高清预览）
+        # 几何预处理缓存：[(底图引用, 几何签名, 处理结果), ...]
+        # 镜头校正 / Upright 只跟底图和几何参数有关，调色变化时直接复用
+        self._geo_cache = []
+        # 后台预览渲染：大图时避免整条管线卡住界面，只保留最新请求
+        self._preview_worker = None
+        self._preview_pending = None
+        self._preview_seq = 0
+        self._async_preview_enabled = True
+        # 放大检视的高分辨率细节层：后台按当前视口渲染原图局部
+        self._detail_enabled = True
+        self._detail_worker = None
+        self._detail_pending = None
+        self._detail_seq = 0
+        self._detail_last_key = None
         self._dirty = False         # 当前编辑自打开/上次导出后是否有改动
         self._batch_worker = None
         self._batch_progress = None
@@ -167,6 +207,12 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(40)  # 40ms 内的多次请求合并为一次
         self._render_timer.timeout.connect(self._render)
+
+        # 放大检视细节渲染防抖：缩放/平移/参数停止变化一小会儿后再渲染高清区域
+        self._detail_timer = QTimer(self)
+        self._detail_timer.setSingleShot(True)
+        self._detail_timer.setInterval(160)
+        self._detail_timer.timeout.connect(self._request_detail_render)
 
         # RAW 参数拖动节流：250ms 内只做一次半尺寸重解码预览
         self._raw_timer = QTimer(self)
@@ -199,6 +245,7 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
 
         self._init_ai_state()
         self._init_extra_state()
+        self._init_clone_state()
         self._wheel_arm_guard = install_wheel_arm_guard(self)
 
         # 滤镜状态：LUT 预设懒加载，当前选中项 + 强度
@@ -226,6 +273,14 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._canvas = PhotoCanvas()
         self._canvas.setText("还没打开照片\n用菜单 文件 → 打开 选一张图")
         self._canvas.maskDragStarted.connect(self._on_mask_drag_started)
+        self._canvas.guideDrawn.connect(self._on_upright_guide_drawn)
+        self._canvas.focusPicked.connect(self._on_focus_picked)
+        self._canvas.cloneSourcePicked.connect(self._on_clone_source_picked)
+        self._canvas.cloneStrokeStarted.connect(self._on_clone_stroke_started)
+        self._canvas.cloneStrokeMoved.connect(self._on_clone_stroke_moved)
+        self._canvas.cloneStrokeFinished.connect(self._on_clone_stroke_finished)
+        self._canvas.cloneNeedsSource.connect(self._on_clone_needs_source)
+        self._canvas.viewChanged.connect(self._on_canvas_view_changed)
         self._canvas.maskChanged.connect(self._on_mask_changed)
         self._canvas.maskDragFinished.connect(self._on_mask_drag_finished)
         self._canvas.aiClickRequested.connect(self._on_ai_click)
@@ -236,15 +291,6 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
 
         # 画布上方的缩放工具条：与蒙版工具分开，避免和 AI 单击选主体混淆
         zoom_row = QHBoxLayout()
-        self._zoom_toggle = QToolButton()
-        self._zoom_toggle.setText("自由缩放")
-        self._zoom_toggle.setCheckable(True)
-        self._zoom_toggle.setToolTip(
-            "开启后拖动画布平移；此时单击不会触发 AI 选区。"
-            "滚轮随时可缩放，也可用 Ctrl+滚轮或 +/- 键。"
-        )
-        self._zoom_toggle.toggled.connect(self._on_zoom_tool_toggled)
-        zoom_row.addWidget(self._zoom_toggle)
         fit_btn = QPushButton("适应窗口")
         fit_btn.clicked.connect(self._canvas.reset_zoom)
         zoom_row.addWidget(fit_btn)
@@ -394,9 +440,6 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._split_button.setCheckable(True)
         self._split_button.setToolTip("打开后拖动画面中间的竖线：左侧原图，右侧调整后")
         self._split_button.toggled.connect(self._on_split_toggled)
-        adjust_layout.addWidget(self._reset_button)
-        adjust_layout.addWidget(self._compare_button)
-        adjust_layout.addWidget(self._split_button)
 
         # HSL 分区调色：并入调整页底部，和 AI 降噪一样用分组框框起来
         hsl_group = QGroupBox("HSL 分区调色")
@@ -658,7 +701,7 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         crop_layout.addLayout(crop_action_row)
         self._build_transform_controls(crop_layout)
         crop_layout.addStretch()
-        self._tabs.addTab(crop_page, "裁剪")
+        self._crop_tab_index = self._tabs.addTab(crop_page, "裁剪")
         self._tabs.addTab(mask_page, "蒙版")
         self._refresh_mask_list()
 
@@ -710,9 +753,78 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         filter_layout.addWidget(self._luts_hint)
         self._tabs.addTab(filter_page, "滤镜")
 
-        # ===== 分页：效果（暗角 + 颗粒）=====
+        # ===== 分页：效果（镜头校正 + 暗角 + 颗粒）=====
         effects_page = QWidget()
         effects_layout = QVBoxLayout(effects_page)
+
+        # 镜头校正：导入 Adobe .lcp / lensfun .xml 配置文件，自动应用畸变与暗角修正
+        lens_group = QGroupBox("镜头校正")
+        self._lens_group = lens_group
+        lens_layout = QVBoxLayout(lens_group)
+        self._lens_name_label = QLabel(self._lens_label_text(None))
+        self._lens_name_label.setWordWrap(True)
+        lens_layout.addWidget(self._lens_name_label)
+        # 内置镜头库：随程序打包的 lensfun 数据库，输入型号搜索/选中即应用
+        self._lens_combo = QComboBox()
+        self._lens_combo.setEditable(True)
+        self._lens_combo.setInsertPolicy(QComboBox.NoInsert)
+        # 不按最长的镜头名撑开下拉框，否则会把右栏撑出横向滚动条
+        self._lens_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._lens_combo.setMinimumContentsLength(12)
+        self._lens_combo.setToolTip("从内置镜头库（lensfun，CC BY-SA 3.0）选择镜头，输入型号片段可搜索")
+        self._lens_combo.lineEdit().setPlaceholderText("内置镜头库：输入型号搜索 / 选择镜头…")
+        self._lens_combo.lineEdit().setClearButtonEnabled(True)
+        try:
+            from engine.lens_db import all_lens_names
+            _lens_names = all_lens_names()
+        except Exception:
+            log.exception("加载内置镜头库失败")
+            _lens_names = []
+        self._lens_combo.addItems(_lens_names)
+        self._lens_combo.setCurrentIndex(-1)
+        _lens_completer = QCompleter(_lens_names, self._lens_combo)
+        _lens_completer.setCaseSensitivity(Qt.CaseInsensitive)
+        _lens_completer.setFilterMode(Qt.MatchContains)
+        _lens_completer.setCompletionMode(QCompleter.PopupCompletion)
+        self._lens_combo.setCompleter(_lens_completer)
+        self._lens_combo.activated.connect(self._on_lens_combo_activated)
+        self._lens_combo.lineEdit().returnPressed.connect(self._on_lens_combo_text)
+        lens_layout.addWidget(self._lens_combo)
+        lens_buttons = QHBoxLayout()
+        self._import_lens_button = QPushButton("导入镜头文件...")
+        self._import_lens_button.setToolTip(
+            "导入 Adobe Camera Raw 的 .lcp 镜头配置文件，或 lensfun 的 .xml"
+        )
+        self._import_lens_button.clicked.connect(self._on_import_lens)
+        self._clear_lens_button = QPushButton("清除")
+        self._clear_lens_button.clicked.connect(self._on_clear_lens)
+        lens_buttons.addWidget(self._import_lens_button)
+        lens_buttons.addWidget(self._clear_lens_button)
+        lens_layout.addLayout(lens_buttons)
+        self._lens_sliders = {}
+        self._lens_labels = {}
+        for name, key in (("畸变校正", "distortion"), ("暗角校正", "vignette")):
+            slider = self._make_slider(0, 100)
+            slider.setValue(100)
+            label = QLabel("100%")
+            slider.valueChanged.connect(
+                lambda value, k=key: self._on_lens_slider_changed(value, k)
+            )
+            slider.sliderPressed.connect(self._on_lens_pressed)
+            slider.sliderReleased.connect(self._on_lens_released)
+            self._lens_sliders[key] = slider
+            self._lens_labels[key] = label
+            lens_layout.addLayout(self._slider_row(name, slider, label))
+        lens_hint = QLabel("打开照片时会按 EXIF 镜头型号与焦距自动匹配内置镜头库并校正；"
+                           "也可从上方选镜头或导入 .lcp/.xml；强度 0 可临时关闭该项。")
+        lens_hint.setWordWrap(True)
+        lens_hint.setStyleSheet("color: #888;")
+        lens_layout.addWidget(lens_hint)
+        effects_layout.addWidget(lens_group)
+        self._apply_lens_controls(None)
+
+        # 镜头模糊（景深虚化）：按景深图虚化失焦区域，类 Lightroom Lens Blur
+        self._build_lens_blur_controls(effects_layout)
 
         effects_layout.addWidget(QLabel("暗角 / 晕影（只压暗边缘，中心不变）"))
         self._vignette_sliders = {}
@@ -759,7 +871,14 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         effects_layout.addWidget(self._reset_grain_button)
         effects_layout.addStretch()
 
-        self._tabs.addTab(effects_page, "效果")
+        # 内容较多，放进滚动区，小窗口也不会截断下方控件
+        effects_scroll = QScrollArea()
+        effects_scroll.setWidgetResizable(True)
+        effects_scroll.setWidget(effects_page)
+        self._effects_tab_index = self._tabs.addTab(effects_scroll, "效果")
+
+        # 修饰页（仿制图章）；放在效果之后、AI 功能之前
+        self._clone_tab_index = self._build_clone_page()
 
         self._build_ai_page()
         self._mask_tab_index = self._tabs.indexOf(mask_page)
@@ -779,7 +898,12 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         # 导航器从画布浮窗移到左栏；加入布局会自动改父控件，画布不再负责定位
         self._nav_widget = self._canvas.navigator()
         left_panel.addWidget(self._nav_widget, 0, Qt.AlignHCenter)
-        left_panel.addSpacing(14)  # 历史记录往下移一点，和导航器拉开距离
+        # 原图对比与重置按钮放在导航器下方、历史记录上方，切换右侧分页也常驻可见
+        left_panel.addSpacing(10)
+        left_panel.addWidget(self._reset_button)
+        left_panel.addWidget(self._compare_button)
+        left_panel.addWidget(self._split_button)
+        left_panel.addSpacing(14)  # 历史记录往下移一点，和按钮组拉开距离
         left_panel.addWidget(QLabel("历史步骤"))
         self._history_list = QListWidget()
         self._history_list.currentRowChanged.connect(self._on_history_clicked)
@@ -961,6 +1085,39 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
     def _current_image_ref(self):
         return (self._original_full, self._original, self._original_fast)
 
+    def _current_pristine_ref(self):
+        return self._pristine_ref
+
+    def _pristine_preview(self):
+        """按住看原图 / 对比滑杆左侧使用的「最原始的图」预览。
+
+        仿制图章、AI 消除/降噪、RAW 重解码只改当前底图，不影响这里；只有当
+        裁剪/旋转/扩图等几何操作后才会同步更新。快照缺失或尺寸对不上时退回
+        当前底图，保持旧行为。
+        """
+        pristine = self._pristine_ref
+        if pristine is not None and len(pristine) >= 2 and pristine[1] is not None:
+            img = pristine[1]
+            if self._original is None or img.size == self._original.size:
+                return img
+        return self._original
+
+    def _pad_pristine_for_outpaint(self, pad_x, pad_y):
+        """AI 扩图扩大画布后，把最原始图像放到同样大小的画布中央（四周补黑）。"""
+        pristine = self._pristine_ref
+        if not pristine or pristine[0] is None:
+            return
+        pad_x, pad_y = int(pad_x), int(pad_y)
+        if pad_x <= 0 and pad_y <= 0:
+            return
+        from PIL import Image as PILImage
+        img = pristine[0].convert("RGB")
+        out = PILImage.new(
+            "RGB", (img.width + 2 * pad_x, img.height + 2 * pad_y), (0, 0, 0),
+        )
+        out.paste(img, (pad_x, pad_y))
+        self._pristine_ref = (out, make_preview(out), make_preview(out, max_edge=700))
+
     def _snapshot(self, label, force=False):
         """把当前完整状态（全局滑块+局部参数组+多蒙版+图像引用）记为一步历史。"""
         state = self._current_state()
@@ -979,10 +1136,23 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
             mask = None
             step_masks = layers
         image_ref = self._current_image_ref()
+        pristine_now = self._current_pristine_ref()
         cur = self._history[self._history_index]
+        cur_pristine = getattr(cur, "pristine_ref", None)
+        if cur_pristine is None and cur.image_ref is not None:
+            # 兼容旧历史步骤：没有单独保存最原始图像时按当前底图处理
+            cur_pristine = cur.image_ref
+        same_pristine = (
+            (cur_pristine is None and pristine_now is None)
+            or (
+                cur_pristine is not None and pristine_now is not None
+                and len(cur_pristine) == len(pristine_now)
+                and all(a is b for a, b in zip(pristine_now, cur_pristine))
+            )
+        )
         same_images = cur.image_ref is not None and all(
             a is b for a, b in zip(image_ref, cur.image_ref)
-        )
+        ) and same_pristine
         raw_now = self._current_raw_params()
         cur_raw = getattr(cur, "raw", None)
         hsl_now = self._current_hsl()
@@ -1011,7 +1181,7 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
             HistoryStep(
                 state, local, mask, label, image_ref, filt, raw_now,
                 hsl_now, wb_now, effects_now, extra_now,
-                step_masks, self._active_mask_index,
+                step_masks, self._active_mask_index, pristine_now,
             )
         )
         self._history_index = len(self._history) - 1
@@ -1050,6 +1220,11 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         # 恢复该步骤对应的图像（普通步骤共享引用，裁剪步骤指向裁剪后的图）
         if step.image_ref is not None:
             self._original_full, self._original, self._original_fast = step.image_ref
+        pristine = getattr(step, "pristine_ref", None)
+        if pristine is not None:
+            self._pristine_ref = pristine
+        elif step.image_ref is not None:
+            self._pristine_ref = step.image_ref
         for (_name, key, _low, _high), value in zip(ADJUSTMENTS, step.state[:5]):
             slider = self._sliders[key]
             slider.blockSignals(True)
@@ -1485,16 +1660,39 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         return "画笔"
 
     def _on_tab_changed(self, index):
-        """从蒙版页切换到其他分页时自动退回鼠标模式，避免光标仍是蒙版画笔。"""
+        """离开蒙版/裁剪/效果/修饰页时回到合适模式；进入修饰页自动启用仿制图章。"""
         previous = getattr(self, "_last_tab_index", index)
         self._last_tab_index = index
-        if previous != getattr(self, "_mask_tab_index", -1):
-            return
-        if index == getattr(self, "_mask_tab_index", -1):
-            return
         canvas = getattr(self, "_canvas", None)
-        if canvas is not None and canvas.tool() != PhotoCanvas.TOOL_ZOOM:
-            self._select_tool(PhotoCanvas.TOOL_ZOOM)
+        if canvas is None:
+            return
+        clone_tab = getattr(self, "_clone_tab_index", -1)
+        if previous == clone_tab and index != clone_tab:
+            if canvas.tool() == PhotoCanvas.TOOL_CLONE:
+                self._select_tool(PhotoCanvas.TOOL_ZOOM)
+        mask_tab = getattr(self, "_mask_tab_index", -1)
+        if previous == mask_tab and index != mask_tab:
+            if canvas.tool() != PhotoCanvas.TOOL_ZOOM:
+                self._select_tool(PhotoCanvas.TOOL_ZOOM)
+        crop_tab = getattr(self, "_crop_tab_index", -1)
+        if previous == crop_tab and index != crop_tab:
+            if canvas.tool() == PhotoCanvas.TOOL_GUIDE:
+                canvas.set_tool(PhotoCanvas.TOOL_ZOOM)
+        effects_tab = getattr(self, "_effects_tab_index", -1)
+        if previous == effects_tab and index != effects_tab:
+            if canvas.tool() == PhotoCanvas.TOOL_FOCUS:
+                self._leave_focus_pick()
+        if index == clone_tab and index != previous:
+            # 离开效果页时顺手关掉「查看深度图」，否则仿制会画在深度图上
+            if getattr(self, "_lens_blur_show_depth", False):
+                viz = getattr(self, "_blur_viz_check", None)
+                if viz is not None:
+                    viz.setChecked(False)
+            self._select_tool(PhotoCanvas.TOOL_CLONE)
+            if self._clone_source is None:
+                self.statusBar().showMessage(
+                    "仿制图章：按住 Alt 点击画面设置取样点，再在目标位置按住左键拖动涂抹"
+                )
 
     def _sync_mask_mode_combo(self, tool):
         """让蒙版页的操作模式下拉框与当前工具保持一致。"""
@@ -1527,48 +1725,44 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
                 tool = PhotoCanvas.TOOL_BRUSH
             self._select_tool(tool)
 
-    def _on_zoom_tool_toggled(self, checked):
-        """自由缩放开关：与鼠标模式（拖动平移）互相同步。"""
-        if checked:
-            self._select_tool(PhotoCanvas.TOOL_ZOOM)
-            self.statusBar().showMessage(
-                "鼠标模式：拖动平移，滚轮缩放，双击切换适应窗口 / 2×；单击不会触发 AI 选区"
-            )
-        else:
-            in_mask_tab = (
-                getattr(self, "_tabs", None) is not None
-                and self._tabs.currentIndex() == getattr(self, "_mask_tab_index", -1)
-            )
-            if not in_mask_tab:
-                # 非蒙版页关掉自由缩放：只变成普通箭头鼠标，不再激活蒙版画笔
-                self._select_tool(PhotoCanvas.TOOL_NONE)
-                return
-            tool = getattr(self, "_last_edit_tool", PhotoCanvas.TOOL_BRUSH)
-            if tool in (PhotoCanvas.TOOL_ZOOM, PhotoCanvas.TOOL_NONE):
-                tool = PhotoCanvas.TOOL_BRUSH
-            self._select_tool(tool)
-
     def _on_zoom_changed(self, zoom):
-        self._zoom_label.setText(
-            "适应窗口" if zoom <= 1.001 else f"放大 {zoom:.0%}"
-        )
+        if zoom <= 1.001:
+            self._zoom_label.setText("适应窗口")
+            return
+        try:
+            canvas = self._canvas
+            dpr = float(canvas.devicePixelRatioF() or 1.0)
+            full = canvas._source_full_size
+            src_w = full[0] if full else (canvas._image_size[0] if canvas._image_size else 0)
+            disp_w = canvas._display_rect[2] if canvas._display_rect else 0
+            pct = disp_w * dpr / max(1, src_w) * 100.0
+            self._zoom_label.setText(f"{pct:.0f}%")
+        except Exception:
+            self._zoom_label.setText(f"放大 {zoom:.0%}")
 
     def _select_tool(self, tool):
-        """统一切换画布工具：同步工具按钮、自由缩放开关与操作模式下拉框。"""
+        """统一切换画布工具：同步工具按钮与操作模式下拉框。"""
         if tool in MASK_PAINT_TOOLS:
             self._last_mask_tool = tool
         if tool in MASK_PAINT_TOOLS or tool == PhotoCanvas.TOOL_AI:
             self._last_edit_tool = tool
-        toggle = getattr(self, "_zoom_toggle", None)
-        if toggle is not None:
-            want = (tool == PhotoCanvas.TOOL_ZOOM)
-            if toggle.isChecked() != want:
-                toggle.blockSignals(True)
-                toggle.setChecked(want)
-                toggle.blockSignals(False)
         self._canvas.set_tool(tool)
         for t, btn in getattr(self, "_tool_buttons", {}).items():
             btn.setChecked(t == tool)
+        focus_btn = getattr(self, "_focus_pick_button", None)
+        if focus_btn is not None and focus_btn.isChecked() and tool != PhotoCanvas.TOOL_FOCUS:
+            focus_btn.blockSignals(True)
+            focus_btn.setChecked(False)
+            focus_btn.blockSignals(False)
+        clone_btn = getattr(self, "_clone_tool_button", None)
+        if clone_btn is not None:
+            want_clone = tool == PhotoCanvas.TOOL_CLONE
+            if clone_btn.isChecked() != want_clone:
+                clone_btn.blockSignals(True)
+                clone_btn.setChecked(want_clone)
+                clone_btn.blockSignals(False)
+        if tool == PhotoCanvas.TOOL_CLONE:
+            self._sync_clone_brush()
         self._sync_mask_mode_combo(tool)
         # 选中任何蒙版工具或 AI 选区时自动打开蒙版预览，方便看到涂在哪里
         if (tool in MASK_PAINT_TOOLS or tool == PhotoCanvas.TOOL_AI) and \
@@ -1772,6 +1966,242 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
             self.statusBar().showMessage(f"一键选人物失败：{e}")
         finally:
             self._ai_busy = False
+
+    # ---------- 镜头校正 ----------
+
+    @staticmethod
+    def _lens_label_text(profile):
+        if profile is None:
+            return "未启用镜头校正：可从下方内置镜头库选择，或导入 .lcp / lensfun .xml"
+        lines = [f"已应用：{profile.get('name') or '镜头配置文件'}"]
+        lines.append(lens_summary(profile))
+        return "\n".join(lines)
+
+    @staticmethod
+    def _lens_tooltip(profile):
+        if profile is None:
+            return ("支持内置 lensfun 镜头库（按 EXIF 自动匹配）、Adobe Camera Raw 的 .lcp、"
+                    "lensfun .xml，以及简单 JSON 镜头配置")
+        meta = []
+        if profile.get("lens"):
+            meta.append(f"镜头：{profile['lens']}")
+        if profile.get("camera"):
+            meta.append(f"相机：{profile['camera']}")
+        if profile.get("focal_length"):
+            meta.append(f"焦距：{profile['focal_length']:g} mm")
+        if profile.get("crop_factor"):
+            meta.append(f"裁切系数：{profile['crop_factor']:g}")
+        return "\n".join(meta) or "镜头配置文件"
+
+    def _current_lens_strengths(self):
+        sliders = getattr(self, "_lens_sliders", None)
+        if not sliders:
+            return (100, 100)
+        return (
+            int(sliders["distortion"].value()),
+            int(sliders["vignette"].value()),
+        )
+
+    def _apply_lens_controls(self, profile):
+        """把镜头配置与强度写回控件（不触发渲染/信号）。"""
+        sliders = getattr(self, "_lens_sliders", None)
+        if not sliders:
+            return
+        if profile is not None:
+            values = (
+                int(profile.get("distortion_strength", 100)),
+                int(profile.get("vignette_strength", 100)),
+            )
+        else:
+            values = (100, 100)
+        for key, value in zip(("distortion", "vignette"), values):
+            slider = sliders[key]
+            slider.blockSignals(True)
+            slider.setValue(value)
+            slider.blockSignals(False)
+            slider.setEnabled(profile is not None)
+            self._lens_labels[key].setText(f"{value}%")
+        self._clear_lens_button.setEnabled(profile is not None)
+        self._lens_name_label.setText(self._lens_label_text(profile))
+        self._lens_name_label.setToolTip(self._lens_tooltip(profile))
+        self._lens_last_values = values
+        combo = getattr(self, "_lens_combo", None)
+        if combo is not None:
+            text = ""
+            if profile is not None:
+                try:
+                    from engine.lens_db import is_builtin_name
+                    if is_builtin_name(profile.get("name") or ""):
+                        text = profile["name"]
+                except Exception:
+                    text = ""
+            combo.blockSignals(True)
+            combo.setEditText(text)
+            combo.blockSignals(False)
+
+    def _auto_match_lens_profile(self, path):
+        """按图片/RAW 的 EXIF 镜头、焦距与光圈在内置镜头库里找配置；没有返回 None。"""
+        hint_lens, hint_focal, hint_aperture = (None, 0.0, 0.0)
+        try:
+            hint_lens, hint_focal, hint_aperture = exif_lens_info(path)
+        except Exception:
+            log.exception("读取 EXIF 镜头信息失败：%s", path)
+        self._lens_hint = (hint_lens, hint_focal, hint_aperture)
+        if not hint_lens:
+            return None
+        try:
+            from engine.lens_db import find_builtin_profile
+            return find_builtin_profile(hint_lens, hint_focal, hint_aperture)
+        except Exception:
+            log.exception("自动匹配内置镜头失败：%s", path)
+            return None
+
+    def _on_lens_combo_activated(self, index):
+        name = self._lens_combo.itemText(index) if index >= 0 else ""
+        self._apply_builtin_lens(name)
+
+    def _on_lens_combo_text(self):
+        self._apply_builtin_lens(self._lens_combo.currentText())
+
+    def _apply_builtin_lens(self, name):
+        """从内置镜头库按显示名套用镜头校正（手动选择时调用）。"""
+        name = str(name or "").strip()
+        if not name:
+            return
+        try:
+            from engine.lens_db import profile_for_name
+        except Exception:
+            log.exception("加载内置镜头库失败")
+            return
+        hint = tuple(getattr(self, "_lens_hint", (None, 0.0, 0.0)) or (None, 0.0, 0.0))
+        focal = float(hint[1] or 0.0) if len(hint) > 1 else 0.0
+        aperture = float(hint[2] or 0.0) if len(hint) > 2 else 0.0
+        profile = profile_for_name(name, focal, aperture)
+        if profile is None:
+            self.statusBar().showMessage(f"内置镜头库里没有这支镜头或缺少标定数据：{name}")
+            return
+        self._lens_profile = profile
+        self._apply_lens_controls(profile)
+        self._render()
+        self._snapshot(f"镜头校正：{profile['name']}")
+        self.statusBar().showMessage(
+            f"已应用内置镜头校正：{profile['name']}（{lens_summary(profile)}）"
+        )
+
+    def _on_import_lens(self):
+        from .settings import get_last_dir, set_last_dir
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入镜头配置文件", get_last_dir(),
+            "镜头配置文件 (*.lcp *.xml *.json);;所有文件 (*)",
+        )
+        if not path:
+            return
+        # 当前图片的 EXIF 镜头/焦距/光圈：用于在 lensfun 数据库文件里自动选中对应镜头与标定档
+        hint_lens, hint_focal, hint_aperture = (None, 0.0, 0.0)
+        if getattr(self, "_source_path", None):
+            try:
+                hint_lens, hint_focal, hint_aperture = exif_lens_info(self._source_path)
+            except Exception:
+                hint_lens, hint_focal, hint_aperture = (None, 0.0, 0.0)
+        try:
+            try:
+                profile = parse_profile(path, focal=hint_focal, aperture=hint_aperture)
+            except LensSelectionRequired as need:
+                profile = None
+                if hint_lens:
+                    try:
+                        profile = parse_profile(
+                            path, lens_name=hint_lens, focal=hint_focal, aperture=hint_aperture
+                        )
+                    except LensSelectionRequired:
+                        profile = None
+                if profile is None:
+                    names = need.names
+                    default_index = 0
+                    if hint_lens:
+                        key = hint_lens.lower()
+                        for i, candidate in enumerate(names):
+                            low = candidate.lower()
+                            if key and (key in low or low in key):
+                                default_index = i
+                                break
+                    chosen, ok = QInputDialog.getItem(
+                        self,
+                        "选择镜头",
+                        f"该文件包含 {len(names)} 支镜头，请选择要导入的一支：",
+                        names,
+                        default_index,
+                        False,
+                    )
+                    if not ok or not chosen:
+                        return
+                    profile = parse_profile(
+                        path, lens_name=chosen, focal=hint_focal, aperture=hint_aperture
+                    )
+        except Exception as e:
+            log.exception("导入镜头配置文件失败：%s", path)
+            QMessageBox.warning(self, "导入失败", f"无法解析镜头配置文件：\n{e}")
+            return
+        self._lens_profile = profile
+        set_last_dir(os.path.dirname(os.path.abspath(path)))
+        self._apply_lens_controls(profile)
+        self._render()
+        self._snapshot(f"导入镜头校正：{profile['name']}")
+        self.statusBar().showMessage(
+            f"已导入镜头配置文件：{profile['name']}（{lens_summary(profile)}）"
+        )
+
+    def _on_clear_lens(self):
+        if self._lens_profile is None:
+            return
+        self._lens_profile = None
+        self._apply_lens_controls(None)
+        self._render()
+        self._snapshot("清除镜头校正")
+        self.statusBar().showMessage("已清除镜头校正")
+
+    @staticmethod
+    def _describe_lens_strength_change(old, new):
+        old = tuple(old or (100, 100))
+        new = tuple(new or (100, 100))
+        parts = []
+        for name, before, after in zip(("畸变校正", "暗角校正"), old, new):
+            if before != after:
+                parts.append(f"{name} {after - before:+d}%")
+        return "，".join(parts)
+
+    def _on_lens_pressed(self):
+        self._lens_drag_start = self._current_lens_strengths()
+        self._interacting = True
+
+    def _on_lens_slider_changed(self, value, key):
+        labels = getattr(self, "_lens_labels", {})
+        if key in labels:
+            labels[key].setText(f"{value}%")
+        if self._lens_profile is None:
+            return
+        if self._interacting:
+            self._request_render()
+            return
+        old = tuple(getattr(self, "_lens_last_values", self._current_lens_strengths()))
+        new = self._current_lens_strengths()
+        self._lens_last_values = new
+        self._render()
+        label = self._describe_lens_strength_change(old, new)
+        if label:
+            self._snapshot(label)
+
+    def _on_lens_released(self):
+        self._interacting = False
+        self._render_timer.stop()
+        self._render()
+        new = self._current_lens_strengths()
+        old = getattr(self, "_lens_drag_start", None) or new
+        self._lens_drag_start = None
+        self._lens_last_values = new
+        label = self._describe_lens_strength_change(old, new)
+        if label:
+            self._snapshot(label)
 
     # ---------- 效果（暗角 / 颗粒） ----------
 
@@ -1985,6 +2415,7 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
             QMessageBox.information(self, "提示", "请先点“进入裁剪”并调整好框。")
             return
         box = self._canvas.crop_box()
+        self._reset_upright_state()  # 裁剪后原图坐标变化，透视参数/引导线重置
         try:
             # 在预览图上裁剪，得到新的三图组
             new_preview = apply_crop(self._original, box)
@@ -1997,6 +2428,25 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
                 int(box[2] * fw / pw), int(box[3] * fh / ph),
             )
             new_full = apply_crop(self._original_full, full_box)
+            # 最原始图像按同样的框裁剪，保持与当前底图尺寸一致
+            pristine = self._pristine_ref
+            self._pristine_ref = None
+            if (pristine is not None and len(pristine) >= 2
+                    and pristine[0] is not None and pristine[1] is not None
+                    and pristine[1].size == self._original.size):
+                p_preview, p_full = pristine[1], pristine[0]
+                p_pw, p_ph = p_preview.size
+                p_fw, p_fh = p_full.size
+                p_full_box = (
+                    int(box[0] * p_fw / p_pw), int(box[1] * p_fh / p_ph),
+                    int(box[2] * p_fw / p_pw), int(box[3] * p_fh / p_ph),
+                )
+                new_p_full = apply_crop(p_full, p_full_box)
+                new_p_preview = apply_crop(p_preview, box)
+                self._pristine_ref = (
+                    new_p_full, new_p_preview,
+                    make_preview(new_p_full, max_edge=700),
+                )
             # 所有蒙版层同步裁剪
             if self._mask_layers:
                 for layer in self._mask_layers:
@@ -2012,6 +2462,8 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
             self._original = new_preview
             self._original_fast = new_fast
             self._ai_points = []  # 裁剪后旧点坐标失效
+            self._invalidate_depth_state()  # 裁剪改变构图，景深与焦点需重算
+            self._reset_clone_state()  # 裁剪改变构图，旧取样点坐标失效
         except Exception as e:
             QMessageBox.warning(self, "裁剪失败", f"无法完成裁剪：\n{e}")
             return
@@ -2028,10 +2480,19 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
 
     # ---------- 文件与渲染 ----------
 
-    def _open_image(self, start_dir: str | None = None):
+    def _open_image(self, checked=False, start_dir: str | None = None):
+        """打开文件选择框并载入图片。
+
+        QAction.triggered 会把 checked(bool) 作为第一个参数传进来，
+        这里要忽略它，否则会被当成目录传给 QFileDialog 导致 TypeError。
+        """
+        if isinstance(checked, str) and start_dir is None:
+            # 兼容旧调用：_open_image("某个目录")
+            start_dir = checked
+        if not isinstance(start_dir, str) or not start_dir:
+            start_dir = get_last_dir()
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开照片", start_dir if start_dir is not None else get_last_dir(),
-            OPEN_FILE_FILTER,
+            self, "打开照片", start_dir, OPEN_FILE_FILTER,
         )
         if not path:
             return
@@ -2069,7 +2530,11 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._original = make_preview(self._original_full)
         # 拖动时用的低清版：长边 700，渲染快约 4 倍，松手后恢复高清
         self._original_fast = make_preview(self._original_full, max_edge=700)
+        # 记住这次打开的最原始图像，供「按住看原图」/对比滑杆使用
+        self._pristine_ref = self._current_image_ref()
         self._interacting = False
+        self._invalidate_depth_state()
+        self._reset_clone_state()
         is_preview = needs_preview(self._original_full)
 
         self._reset_sliders()
@@ -2078,10 +2543,15 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._clear_all_masks()
         self._mask_name_counter = 0
         self._ai_image_id = None
+        # 开箱即用的镜头校正：按 EXIF 镜头型号与焦距自动匹配内置 lensfun 镜头库
+        auto_lens = self._auto_match_lens_profile(path)
+        self._lens_profile = auto_lens
+        self._apply_lens_controls(auto_lens)
         self._history = [HistoryStep(
             ZERO_STATE, ZERO_LOCAL, None, "原始状态",
             self._current_image_ref(), None, self._current_raw_params(),
-            ZERO_HSL, None, None, None, [], -1,
+            ZERO_HSL, None, None, self._current_extra(), [], -1,
+            self._pristine_ref,
         )]
         self._history_index = 0
         self._dirty = False
@@ -2089,17 +2559,26 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         self._update_history_actions()
         self._refresh_history_list()
         self._render()
+        if self._preview_should_async():
+            # 后台高清预览算好前先立即显示底图，避免还停留在上一张照片
+            self._current = self._original
+            self._canvas.set_source_full_size(self._original_full.size)
+            self._canvas.set_image(self._original, preserve_view=False)
         self._refresh_ai_controls()
         fw, fh = self._original_full.size
         pw, ph = self._original.size
         self.setWindowTitle(f"AuroraMate - {os.path.basename(path)}")
         source = f"RAW（{self._raw_info}）" if getattr(self, "_raw_info", None) else "已打开"
+        lens_note = (
+            f"；已按内置镜头库自动校正：{auto_lens['name']}（可在「效果」页调整或清除）"
+            if auto_lens is not None else ""
+        )
         if is_preview:
             self.statusBar().showMessage(
-                f"{source}：{fw} × {fh} 像素（编辑预览 {pw} × {ph}，保存时按原尺寸输出）"
+                f"{source}：{fw} × {fh} 像素（编辑预览 {pw} × {ph}，保存时按原尺寸输出）{lens_note}"
             )
         else:
-            self.statusBar().showMessage(f"{source}：{fw} × {fh} 像素")
+            self.statusBar().showMessage(f"{source}：{fw} × {fh} 像素{lens_note}")
         set_last_dir(path)
         add_recent_file(path)
         self._refresh_recent_menu()
@@ -2141,10 +2620,12 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
     def _show_original(self):
         if self._original is None:
             return
+        original = self._pristine_preview() or self._original
         self._comparing = True
-        self._canvas.set_image(self._original, preserve_view=True)
-        self._histogram.set_image(self._original)
-        self.statusBar().showMessage("正在查看原图（松开按钮恢复）")
+        self._invalidate_detail()
+        self._canvas.set_image(original, preserve_view=True)
+        self._histogram.set_image(original)
+        self.statusBar().showMessage("正在查看最原始的原图（松开按钮恢复）")
 
     def _show_adjusted(self):
         if self._original is None:
@@ -2157,11 +2638,12 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         """开关前后对比滑杆。两种对比方式互斥，避免画面来源打架。"""
         self._compare_button.setEnabled(not checked)
         if checked:
+            compare_image = self._pristine_preview() or self._original
             self._canvas.set_split_enabled(False)
-            self._canvas.set_compare_image(self._original)
+            self._canvas.set_compare_image(compare_image)
             self._canvas.set_split_enabled(True)
-            self._split_compare_ref = self._original
-            self.statusBar().showMessage("拖动画面中间的竖线：左侧原图，右侧调整后")
+            self._split_compare_ref = compare_image
+            self.statusBar().showMessage("拖动画面中间的竖线：左侧最原始的原图，右侧调整后")
         else:
             self._canvas.set_split_enabled(False)
             self._canvas.set_compare_image(None)
@@ -2240,43 +2722,393 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
         """把全部可见蒙版的数组放大到全分辨率图尺寸，供单张导出/超分共用。"""
         return self._collect_mask_layers(base.size)
 
-    def _apply_adjustments(self, base, mask=None, mask_layers=None):
+    @staticmethod
+    def _geometry_signature(params):
+        """几何参数（镜头校正 + Upright）的稳定签名，用于缓存失效判断。"""
+        extra = normalize_extra((params or {}).get("extra"))
+        return repr((extra.get("lens"), extra.get("upright")))
+
+    def _geometry_base(self, base, params):
+        """返回对 base 做过镜头校正 + Upright 后的图（按底图和几何参数缓存）。
+
+        这两步只与底图和几何参数有关；调整曝光/颜色等滑块时底图不变，
+        可以直接复用上次结果，省掉上百毫秒的重复重采样。
+        """
+        sig = self._geometry_signature(params)
+        for ref, ref_sig, result in self._geo_cache:
+            if ref is base and ref_sig == sig:
+                return result
+        result = apply_geometry(base, params)
+        # 只保留最近两张底图（高清 / 拖动低清）的缓存，避免长期占内存
+        self._geo_cache = [
+            item for item in self._geo_cache if item[0] is not base
+        ] + [(base, sig, result)]
+        self._geo_cache = self._geo_cache[-2:]
+        return result
+
+    def _apply_adjustments(self, base, mask=None, mask_layers=None, preview=False):
         """把当前的调整参数应用到给定图像，返回调整后的图。
 
         base 可以是预览图，也可以是全分辨率原图——预览和保存共用同一套参数。
         mask 需与 base 尺寸一致；mask_layers 为多蒙版层的 [(数组, 局部参数)]。
+        preview=True 表示界面预览：镜头模糊使用后台算好的景深图，还没算好时本次
+        先跳过模糊并请求后台估算，完成后自动重绘；导出时复用同一张景深图，没有
+        缓存则由管线对最终画面现场估算。预览时镜头校正/Upright 走几何缓存。
         """
         params = self._current_render_params()
+        if preview and has_geometry(params):
+            base = self._geometry_base(base, params)
+            params = strip_geometry(params)
+        extra = params.get("extra") or {}
+        depth = None
+        if extra.get("lens_blur"):
+            depth = self._preview_depth_map()
+            if depth is None:
+                if preview:
+                    self._request_depth_async()
+                    extra_copy = dict(extra)
+                    extra_copy["lens_blur"] = None
+                    params = dict(params)
+                    params["extra"] = extra_copy
+        elif preview and getattr(self, "_lens_blur_show_depth", False):
+            depth = self._preview_depth_map()
+            if depth is None:
+                self._request_depth_async()
         filt = params.get("filter")
         lut = self._get_lut(filt[0]) if filt else None
-        return apply_pipeline(base, params, lut=lut, mask=mask, mask_layers=mask_layers)
+        return apply_pipeline(
+            base, params, lut=lut, mask=mask, mask_layers=mask_layers, depth=depth
+        )
 
     def _request_render(self):
         """拖动中请求重绘：用定时器合并连续请求，避免每格都渲染。"""
         self._render_timer.start(40)  # 40ms 内只渲染一次
 
+    def _preview_should_async(self):
+        """大图预览走后台线程；小图（以及多数单元测试）保持同步，行为不变。"""
+        return bool(
+            getattr(self, "_async_preview_enabled", True)
+            and self._original_full is not None
+            and needs_preview(self._original_full)
+        )
+
     def _render(self):
-        """在预览图上应用调整并显示。拖动中用低清图保证流畅。"""
+        """在预览图上应用调整并显示。大图走后台渲染，小图同步渲染。"""
         if self._original is None:
             return
+        # 参数/底图变了：先撤掉旧的高清细节层，等新预览出来后再按视口重画
+        self._invalidate_detail()
+        if self._preview_should_async():
+            self._schedule_preview_render()
+        else:
+            self._render_now()
+
+    def _drag_base(self):
+        """拖动中默认用低清图保证流畅；放大检视时仍用高清预览，避免画面忽大忽小。"""
+        if self._interacting and self._canvas.zoom() <= 1.001:
+            return self._original_fast or self._original
+        return self._original
+
+    def _render_now(self):
+        """同步渲染一遍预览（小图 / 拖动低清 / 导出前的界面路径）。"""
         # 拖动时用低清图（快 4 倍），松手/静态时用高清预览
-        base = self._original_fast if self._interacting else self._original
+        base = self._drag_base()
         if base is None:
             base = self._original
-
         # 多蒙版：每层按自己的局部参数混合，低清图时按比例缩放各层蒙版
         mask_layers = self._collect_mask_layers(base.size)
-        self._current = self._apply_adjustments(base, mask_layers=mask_layers)
+        current = self._apply_adjustments(base, mask_layers=mask_layers, preview=True)
+        self._finish_render(current)
+
+    def _prepare_preview_request(self, base):
+        """在主线程收集一次后台预览渲染所需的纯数据快照。"""
+        mask_layers = self._collect_mask_layers(base.size)
+        params = self._current_render_params()
+        extra = params.get("extra") or {}
+        depth = None
+        if extra.get("lens_blur"):
+            depth = self._preview_depth_map()
+            if depth is None:
+                self._request_depth_async()
+                extra_copy = dict(extra)
+                extra_copy["lens_blur"] = None
+                params = dict(params)
+                params["extra"] = extra_copy
+        elif getattr(self, "_lens_blur_show_depth", False):
+            depth = self._preview_depth_map()
+            if depth is None:
+                self._request_depth_async()
+        if has_geometry(params):
+            base = self._geometry_base(base, params)
+            params = strip_geometry(params)
+        filt = params.get("filter")
+        lut = self._get_lut(filt[0]) if filt else None
+        return base, params, lut, mask_layers, depth
+
+    def _schedule_preview_render(self):
+        """请求一次后台预览渲染；渲染中再次请求只保留最新的一份。"""
+        base = self._drag_base()
+        if base is None:
+            base = self._original
+        prepared = self._prepare_preview_request(base)
+        self._preview_pending = prepared
+        if self._preview_worker is None:
+            self._start_next_preview_render()
+
+    def _start_next_preview_render(self):
+        request = self._preview_pending
+        self._preview_pending = None
+        if request is None:
+            return
+        base, params, lut, mask_layers, depth = request
+        self._preview_seq += 1
+        seq = self._preview_seq
+        worker = PreviewRenderWorker(
+            seq, base, params, lut=lut, mask_layers=mask_layers,
+            depth=depth, parent=self,
+        )
+        worker.rendered.connect(self._on_preview_rendered)
+        worker.failed.connect(self._on_preview_failed)
+        worker.finished.connect(self._on_preview_worker_finished)
+        self._preview_worker = worker
+        worker.start()
+
+    def _on_preview_rendered(self, seq, image):
+        if self._original is None:
+            return
+        # 仿制图章拖动中：先别用后台结果覆盖实时预览，松手后会重新渲染
+        if getattr(self, "_clone_stroke_active", False):
+            return
+        # 有更新的请求排队时丢弃过期结果，避免画面来回跳
+        if seq != self._preview_seq or self._preview_pending is not None:
+            return
+        if getattr(self, "_comparing", False):
+            self._current = image
+            return
+        self._finish_render(image)
+
+    def _on_preview_failed(self, seq, message):
+        log.warning("预览渲染失败：%s", message)
+
+    def _on_preview_worker_finished(self):
+        worker = self._preview_worker
+        self._preview_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._preview_pending is not None:
+            self._start_next_preview_render()
+
+    def _finish_render(self, current):
+        """把渲染好的当前图更新到界面（同步/后台渲染共用）。"""
+        self._current = current
         self._sync_curve_histogram()
-        # 换图/裁剪/RAW 重解码后，对比滑杆左侧的原图也要跟着换
-        if self._split_button.isChecked() and self._split_compare_ref is not self._original:
-            self._canvas.set_compare_image(self._original)
-            self._split_compare_ref = self._original
+        # 镜头模糊的「查看深度图」：画布显示景深灰度图（仅预览，不影响导出）
+        display = self._current
+        if getattr(self, "_lens_blur_show_depth", False):
+            depth_image = self._depth_visual_image()
+            if depth_image is not None:
+                display = depth_image
+        self._update_lens_blur_status()
+        # 换图/裁剪/旋转等改变最原始图像引用时，对比滑杆左侧也要跟着换
+        compare_image = self._pristine_preview() or self._original
+        if self._split_button.isChecked() and self._split_compare_ref is not compare_image:
+            self._canvas.set_compare_image(compare_image)
+            self._split_compare_ref = compare_image
+        if self._original_full is not None:
+            self._canvas.set_source_full_size(self._original_full.size)
         if not self._comparing:
             preserve = not getattr(self, "_view_reset_pending", False)
             self._view_reset_pending = False
-            self._canvas.set_image(self._current, preserve_view=preserve)
+            self._canvas.set_image(display, preserve_view=preserve)
             self._histogram.set_image(self._current)
+            self._update_upright_overlay()
+        self._on_canvas_view_changed()
+
+    # ---------- 放大检视：按视口渲染全分辨率细节 ----------
+
+    def _preview_idle(self):
+        return self._preview_worker is None and self._preview_pending is None
+
+    def _detail_conditions_ok(self):
+        if not getattr(self, "_detail_enabled", True):
+            return False
+        if self._original is None or self._original_full is None:
+            return False
+        if not needs_preview(self._original_full):
+            return False
+        if self._interacting or self._comparing:
+            return False
+        if getattr(self, "_clone_stroke_active", False):
+            return False
+        if getattr(self, "_lens_blur_show_depth", False):
+            return False
+        extra = self._current_extra() or {}
+        if extra.get("lens_blur") is not None:
+            return False
+        if self._canvas._pixmap is None or self._canvas._display_rect is None:
+            return False
+        return True
+
+    def _invalidate_detail(self):
+        """清除高清细节层并作废正在渲染/排队的细节请求。"""
+        timer = getattr(self, "_detail_timer", None)
+        if timer is not None:
+            timer.stop()
+        self._detail_pending = None
+        self._detail_last_key = None
+        self._detail_seq = int(getattr(self, "_detail_seq", 0)) + 1
+        canvas = getattr(self, "_canvas", None)
+        if canvas is not None:
+            canvas.clear_detail_image()
+
+    def _on_canvas_view_changed(self):
+        if not getattr(self, "_detail_enabled", True):
+            return
+        canvas = getattr(self, "_canvas", None)
+        if canvas is None or self._original is None:
+            return
+        if canvas.zoom() <= 1.001:
+            self._invalidate_detail()
+            return
+        self._detail_timer.start(160)
+
+    @staticmethod
+    def _detail_signature(params, layers, lens, upright):
+        return repr((
+            params, lens, upright,
+            [(id(mask), tuple(local or ())) for mask, local in (layers or ())],
+        ))
+
+    def _request_detail_render(self):
+        """缩放/平移/调参停止后：为当前视口渲染一块原图分辨率的细节图。"""
+        if not self._detail_conditions_ok():
+            self._invalidate_detail()
+            return
+        if not self._preview_idle():
+            self._detail_timer.start(120)
+            return
+        canvas = self._canvas
+        if canvas._image_size is None or canvas._display_rect is None:
+            self._invalidate_detail()
+            return
+        pw, ph = canvas._image_size
+        if pw <= 0 or ph <= 0:
+            self._invalidate_detail()
+            return
+        full_w, full_h = self._original_full.size
+        dpr = float(canvas.devicePixelRatioF() or 1.0)
+        dw = canvas._display_rect[2]
+        # 屏幕每个预览像素占多少设备像素；换算成每个原图像素对应的设备像素
+        view_scale = (dw * dpr) / float(pw)
+        full_scale_x = full_w / float(pw)
+        device_per_full = view_scale / max(full_scale_x, 1e-6)
+        if view_scale <= 1.25 or device_per_full <= 0.05:
+            # 还没放大到预览不够用的程度，不必渲染细节
+            self._invalidate_detail()
+            return
+        # 细节渲染分辨率：不超过原图分辨率，略高于屏幕需求（1.25 倍超采样更清晰）
+        scale = min(1.0, device_per_full * 1.25)
+        rect = canvas.visible_image_rect(margin=0.0)
+        if rect is None:
+            self._invalidate_detail()
+            return
+        sx = full_w / float(pw)
+        sy = full_h / float(ph)
+        vx0 = max(0, int(math.floor(rect[0] * sx)))
+        vy0 = max(0, int(math.floor(rect[1] * sy)))
+        vx1 = min(full_w, max(vx0 + 1, int(math.ceil(rect[2] * sx))))
+        vy1 = min(full_h, max(vy0 + 1, int(math.ceil(rect[3] * sy))))
+        # 四周外扩：既减少小幅平移的重复渲染，也给清晰度/锐化等空间滤波留够邻域；
+        # 放大到像素级时可见区域很小，仍保证至少 64 像素的搜索边距，像素颜色才准确
+        pad_x = max(64, int(round((vx1 - vx0) * 0.2)))
+        pad_y = max(64, int(round((vy1 - vy0) * 0.2)))
+        fx0 = max(0, vx0 - pad_x)
+        fy0 = max(0, vy0 - pad_y)
+        fx1 = min(full_w, vx1 + pad_x)
+        fy1 = min(full_h, vy1 + pad_y)
+        if fx1 <= fx0 or fy1 <= fy0:
+            self._invalidate_detail()
+            return
+        box = (fx0, fy0, fx1, fy1)
+
+        params = self._current_render_params()
+        extra = params.get("extra") or {}
+        lens = extra.get("lens")
+        upright = extra.get("upright")
+        layers = self._collect_mask_layers()
+        key = (box, round(scale, 4), self._detail_signature(params, layers, lens, upright))
+        if key == self._detail_last_key and canvas._detail_pixmap is not None:
+            return
+
+        roi_params = strip_geometry(params)
+        roi_extra = dict(roi_params.get("extra") or {})
+        roi_extra["lens_blur"] = None
+        roi_params["extra"] = roi_extra
+        filt = roi_params.get("filter")
+        lut = self._get_lut(filt[0]) if filt else None
+
+        out_w = max(1, int(round((fx1 - fx0) * scale)))
+        out_h = max(1, int(round((fy1 - fy0) * scale)))
+        norm_box = (fx0 / full_w, fy0 / full_h, fx1 / full_w, fy1 / full_h)
+        mask_roi = crop_mask_layers(layers, norm_box, (out_w, out_h))
+        context = {
+            "offset": (fx0 * scale, fy0 * scale),
+            "full_size": (full_w * scale, full_h * scale),
+            "scale": scale,
+        }
+        self._detail_seq += 1
+        self._detail_last_key = key
+        self._detail_pending = (
+            self._detail_seq, self._original_full, lens, upright, box, scale,
+            roi_params, lut, mask_roi, context,
+        )
+        if self._detail_worker is None:
+            self._start_next_detail_render()
+
+    def _start_next_detail_render(self):
+        request = self._detail_pending
+        self._detail_pending = None
+        if request is None:
+            return
+        (seq, full_image, lens, upright, box, scale,
+         roi_params, lut, mask_roi, context) = request
+        worker = DetailRegionWorker(
+            seq, full_image, lens, upright, box, scale, roi_params,
+            lut=lut, mask_layers=mask_roi, context=context, parent=self,
+        )
+        worker.rendered.connect(self._on_detail_rendered)
+        worker.failed.connect(self._on_detail_failed)
+        worker.finished.connect(self._on_detail_worker_finished)
+        self._detail_worker = worker
+        worker.start()
+
+    def _on_detail_rendered(self, seq, image, box):
+        if seq != self._detail_seq or self._detail_pending is not None:
+            return
+        if self._original is None or self._original_full is None:
+            return
+        if not self._detail_conditions_ok():
+            return
+        full_w, full_h = self._original_full.size
+        pw, ph = self._original.size
+        if pw <= 0 or ph <= 0:
+            return
+        src_rect = (
+            box[0] * pw / full_w, box[1] * ph / full_h,
+            box[2] * pw / full_w, box[3] * ph / full_h,
+        )
+        self._canvas.set_detail_image(image, src_rect)
+
+    def _on_detail_failed(self, seq, message):
+        log.warning("细节区域渲染失败：%s", message)
+
+    def _on_detail_worker_finished(self):
+        worker = self._detail_worker
+        self._detail_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if self._detail_pending is not None:
+            self._start_next_detail_render()
 
     def _open_log_folder(self):
         """打开本地日志目录（帮助菜单）。"""
@@ -2604,4 +3436,20 @@ class MainWindow(ExportMixin, RawMixin, PresetMixin, LutMixin,
                 return
         if self.isVisible():
             self._save_window_settings()
+        # 景深估算线程最多跑一秒左右，关窗前等它结束，避免 QThread 被提前销毁
+        worker = getattr(self, "_depth_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.wait(5000)
+        preview_worker = getattr(self, "_preview_worker", None)
+        if preview_worker is not None and preview_worker.isRunning():
+            self._preview_pending = None
+            preview_worker.wait(5000)
+        detail_timer = getattr(self, "_detail_timer", None)
+        if detail_timer is not None:
+            detail_timer.stop()
+        detail_worker = getattr(self, "_detail_worker", None)
+        if detail_worker is not None and detail_worker.isRunning():
+            self._detail_pending = None
+            self._detail_seq += 1
+            detail_worker.wait(8000)
         event.accept()

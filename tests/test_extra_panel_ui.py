@@ -98,7 +98,7 @@ class ExtraPanelUiTest(unittest.TestCase):
     def test_groups_exist_and_tab_order_unchanged(self):
         self.assertEqual(
             [self.window._tabs.tabText(i) for i in range(self.window._tabs.count())],
-            ["调整", "裁剪", "蒙版", "滤镜", "效果", "AI 功能"],
+            ["调整", "裁剪", "蒙版", "滤镜", "效果", "修饰", "AI 功能"],
         )
         titles = [g.title() for g in self.window._adjust_page.findChildren(QGroupBox)]
         for name in ("基础", "曲线", "色阶", "自动色调"):

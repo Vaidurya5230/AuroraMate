@@ -34,7 +34,7 @@ class MenuLayoutTest(unittest.TestCase):
             self.window._tabs.tabText(i)
             for i in range(self.window._tabs.count())
         ]
-        self.assertEqual(tabs, ["调整", "裁剪", "蒙版", "滤镜", "效果", "AI 功能"])
+        self.assertEqual(tabs, ["调整", "裁剪", "蒙版", "滤镜", "效果", "修饰", "AI 功能"])
 
     def test_hsl_is_group_in_adjust_page(self):
         group = self.window._hsl_group

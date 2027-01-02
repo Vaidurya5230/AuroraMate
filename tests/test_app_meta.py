@@ -20,11 +20,13 @@ if ROOT not in sys.path:
 from app import app_log  # noqa: E402
 from app.update_checker import is_newer, parse_version  # noqa: E402
 from app.version import app_version  # noqa: E402
+from tools.version_sync import read_version  # noqa: E402
 
 
 class VersionAndUpdateTest(unittest.TestCase):
     def test_app_version_from_brand_json(self):
-        self.assertEqual(app_version(), "0.6")
+        # 不写死版本号：每次发版递增后测试仍应通过，并与根目录 VERSION 一致
+        self.assertEqual(app_version(), read_version())
 
     def test_parse_version_and_newer(self):
         self.assertEqual(parse_version("v0.6"), (0, 6))
@@ -110,7 +112,7 @@ class HelpMenuTest(unittest.TestCase):
     def test_about_uses_real_version(self):
         self.window._show_about()
         self.assertEqual(self._msgs[-1][0], "about")
-        self.assertIn("v0.6", self._msgs[-1][1][1])
+        self.assertIn(f"v{read_version()}", self._msgs[-1][1][1])
 
     def test_update_checked_newer_and_latest(self):
         self.window._on_update_checked("v0.5", "", "")

@@ -11,13 +11,13 @@
 
 ### 安装版 / 便携版：软件内一键安装
 
-打开 AuroraMate，进入右侧「AI 功能」页，点顶部的 **「一键安装 AI 功能」**：自动下载匹配的 onnxruntime（CPU 版）与三个模型并校验 SHA-256，保存在 `%LOCALAPPDATA%\AuroraMate\ai\`（不写安装目录，卸载也不删模型），完成后自动检测并开放 AI 按钮。安装过程有进度条、可随时取消，已下载的部分下次从断点续传；也可用环境变量 `AURORAMATE_AI_DIR` 指定其它存放目录。打包版不含 `torch`，也不支持 GPU 版 onnxruntime。
+打开 AuroraMate，进入右侧「AI 功能」页，点顶部的 **「一键安装 AI 功能」**：自动下载匹配的 onnxruntime（CPU 版）与四个模型（含镜头模糊用的景深模型）并校验 SHA-256，保存在 `%LOCALAPPDATA%\AuroraMate\ai\`（不写安装目录，卸载也不删模型），完成后自动检测并开放 AI 按钮。安装过程有进度条、可随时取消，已下载的部分下次从断点续传；也可用环境变量 `AURORAMATE_AI_DIR` 指定其它存放目录。打包版不含 `torch`，也不支持 GPU 版 onnxruntime。
 
 ### 只下载模型：绿色 exe（不用装 Python）
 
 到 GitHub Releases 下载 **`AuroraMate_AI_Models.exe`**（约 45 MB），双击运行，
 选择或确认目标文件夹（默认自动定位到源码目录的 `ai/models`），点「开始下载」即可：
-自动下载 LaMa、Real-ESRGAN x4plus、SCUNet 三个 ONNX 模型（共约 333 MB），
+自动下载 LaMa、Real-ESRGAN x4plus、SCUNet 与 Depth Anything V2 Small 四个 ONNX 模型（共约 428 MB），
 逐个校验 SHA-256，已校验通过的自动跳过，失败自动换备用源并支持重试。
 下载完成后还需要安装 `onnxruntime`（可用下面的 `一键启用 AI.bat` 装依赖，跳过模型下载）。
 
@@ -27,7 +27,7 @@
 
 1. 检测 NVIDIA 显卡，用清华镜像安装 GPU 版或 CPU 版 `onnxruntime`（无显卡自动装 CPU 版）
 2. 验证 CUDA 是否真的可用；若驱动/DLL 不匹配，自动卸掉 GPU 版换 CPU 版
-3. 下载 LaMa（199 MB，消除/扩图）、Real-ESRGAN x4plus（64 MB，超分）与 SCUNet（70 MB，降噪）模型，逐个校验 SHA-256；已校验通过的文件自动跳过
+3. 下载 LaMa（199 MB，消除/扩图）、Real-ESRGAN x4plus（64 MB，超分）、SCUNet（70 MB，降噪）与 Depth Anything V2 Small（95 MB，镜头模糊的景深估算）模型，逐个校验 SHA-256；已校验通过的文件自动跳过
 4. 错误时给出中文修复步骤，不需要手动敲命令
 
 命令行可选参数：
@@ -192,6 +192,24 @@ curl -L -o ai/models/scunet_color_real_psnr.onnx "https://hf-mirror.com/Rennart/
 强度滑杆 0~100 控制去噪结果与原图的混合比例；600 万像素以上的大图先在缩小图上求「噪声残差」
 再缩放叠回原图，既控制显存/耗时又保留原图真实细节。降噪结果成为新底图并记入历史，可 Ctrl+Z 撤销；
 与超分、扩图互斥启用，避免同时占用显卡。实测 600×400 加噪图约 3.9 秒（GPU）。
+
+
+### 镜头模糊的景深模型（Depth Anything V2 Small）
+
+主程序「效果」页的**镜头模糊**用单目深度估计区分前景与背景。模型来自
+[onnx-community/depth-anything-v2-small](https://huggingface.co/onnx-community/depth-anything-v2-small)
+（原始模型 depth-anything/Depth-Anything-V2-Small，Apache-2.0 许可），ONNX 权重约 95 MB：
+
+- 文件：`ai/models/depth_anything_v2_small.onnx`
+- SHA-256：`afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c`
+- 下载（任一即可）：
+  - `https://hf-mirror.com/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx?download=true`
+  - `https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx?download=true`
+- 输入 `pixel_values [1,3,H,W]`（长边缩到 518、宽高取 14 的倍数，ImageNet 均值/方差归一化），
+  输出相对逆深度（越大越近）；本程序按 1%~99.5% 百分位拉伸到 0~1 后使用
+- 纯 CPU 推理即可（约 0.2~0.4 秒/张），结果按底图与几何参数缓存，参数调整时复用不重复推理
+- 模型缺失或推理失败时自动退回**简易估算**（局部细节 + 中心/下方先验），镜头模糊仍可用，只是景深不够准
+- 模型权重不进 Git；打包/分发时请保留其 Apache-2.0 许可声明
 
 ## 文件说明
 - `sam_engine.py` — 封装 SAM 的引擎：set_image / click / click_multi（不叫 segment_anything，避免和官方包重名冲突）

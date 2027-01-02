@@ -30,6 +30,8 @@ class CheckBuildTest(unittest.TestCase):
         )
         (resources / "splash.png").write_bytes(b"png")
         (resources / "app_icon.png").write_bytes(b"png")
+        (resources / "lensfun").mkdir()
+        (resources / "lensfun" / "slr-canon.xml").write_text("<lensdatabase/>", encoding="utf-8")
 
     def tearDown(self):
         self.tmp.cleanup()

@@ -73,12 +73,14 @@ def _scaled_tile(seed, cell):
     return tile
 
 
-def apply_grain(rgb, strength=0, size=2, colorize=0, seed=GRAIN_SEED):
+def apply_grain(rgb, strength=0, size=2, colorize=0, seed=GRAIN_SEED, offset=None,
+                scale=1.0):
     """给 RGB 数组加胶片颗粒。
 
     strength: 0~100，0 时返回恒等副本
     size:     1~4，数值越大颗粒越粗
     colorize: 0~100，通道间的差异程度，0 为纯中性颗粒
+    offset:   (x, y) 为该数组在整图中的像素偏移（局部区域渲染时保持颗粒平铺对齐）
     """
     out = np.array(rgb, dtype=np.float32, copy=True)
     try:
@@ -102,15 +104,17 @@ def apply_grain(rgb, strength=0, size=2, colorize=0, seed=GRAIN_SEED):
     # 颗粒相对大小固定：预览图和全分辨率图的颗粒观感一致。
     # cell 随 size 增大而增大（把基础噪声图放大），因此 size 越大颗粒越粗，
     # 而不是把噪声图缩小后高频重复平铺。
-    cell = grain_cell(size)
+    # scale < 1（局部区域按比例缩小渲染）时颗粒同步缩小，保持相对画面的粗细一致
+    cell = max(8, int(round(grain_cell(size) * max(0.05, float(scale or 1.0)))))
     tile = _scaled_tile(seed, cell)
     chroma = _scaled_tile(seed + 1, cell) if colorize > 0 else None
-    xx = np.arange(width) % cell
+    ox, oy = (int(round(offset[0])), int(round(offset[1]))) if offset else (0, 0)
+    xx = (np.arange(width) + ox) % cell
     scale = (strength / 100.0) * 0.30
 
     for y0 in range(0, height, _CHUNK_ROWS):
         y1 = min(height, y0 + _CHUNK_ROWS)
-        yy = np.arange(y0, y1) % cell
+        yy = (np.arange(y0, y1) + oy) % cell
         noise = tile[yy[:, None], xx[None, :]]
 
         chunk = out[y0:y1]
@@ -128,7 +132,8 @@ def apply_grain(rgb, strength=0, size=2, colorize=0, seed=GRAIN_SEED):
     return np.clip(out, 0.0, 1.0)
 
 
-def apply_grain_to_image(image, strength=0, size=2, colorize=0, seed=GRAIN_SEED):
+def apply_grain_to_image(image, strength=0, size=2, colorize=0, seed=GRAIN_SEED,
+                         offset=None, scale=1.0):
     """PIL 版本：接收 RGB 图像，返回加过颗粒的新图像。"""
     from PIL import Image
 
@@ -137,6 +142,6 @@ def apply_grain_to_image(image, strength=0, size=2, colorize=0, seed=GRAIN_SEED)
     w, h = image.size
     arr = np.frombuffer(to_bytes(image), dtype=np.uint8).astype(np.float32)
     arr = arr.reshape(h, w, 3) / 255.0
-    out = apply_grain(arr, strength, size, colorize, seed)
+    out = apply_grain(arr, strength, size, colorize, seed, offset=offset, scale=scale)
     clipped = np.clip(out * 255.0, 0, 255).astype(np.uint8)
     return Image.frombytes("RGB", (w, h), clipped.tobytes())

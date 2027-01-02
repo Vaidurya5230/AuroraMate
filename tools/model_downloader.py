@@ -1,7 +1,7 @@
 """AuroraMate AI 模型下载器（独立绿色程序，无需用户安装 Python）。
 
 双击运行即可选择目标文件夹，下载 AI 消除/扩图（LaMa）、AI 超分（Real-ESRGAN）
-与 AI 降噪（SCUNet）三个 ONNX 模型，逐个校验 SHA-256；已存在且校验通过则跳过。
+AI 降噪（SCUNet）与镜头模糊的景深模型（Depth Anything V2 Small）四个 ONNX 模型，逐个校验 SHA-256；已存在且校验通过则跳过。
 
 命令行模式（供测试/自动化使用）：
     python tools/model_downloader.py --cli --dir "D:/Programs/AuroraMate/ai/models"
@@ -171,7 +171,7 @@ def main(argv=None) -> int:
             self._worker = None
 
             root = QVBoxLayout(self)
-            root.addWidget(QLabel("下载 AI 功能所需的模型（约 333 MB，自动校验 SHA-256）"))
+            root.addWidget(QLabel("下载 AI 功能所需的模型（约 430 MB，自动校验 SHA-256）"))
             root.addWidget(QLabel(
                 "包含：LaMa（AI 消除 / 扩图 199MB）、Real-ESRGAN（超分 64MB）、"
                 "SCUNet（降噪 70MB）"
@@ -275,7 +275,7 @@ def main(argv=None) -> int:
                 self._append("=== 全部模型已就绪 ===")
                 QMessageBox.information(
                     self, "下载完成",
-                    "三个 AI 模型已下载并校验通过，\n"
+                    "四个 AI 模型已下载并校验通过，\n"
                     "现在打开 AuroraMate（源码版）即可使用 AI 功能。"
                 )
             else:

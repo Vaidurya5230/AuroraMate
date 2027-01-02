@@ -70,40 +70,42 @@ def _triple(item):
 
 def _rgb_to_hsv(arr):
     """RGB(0~255) → HSV，返回 H(0~1)、S(0~1)、V(0~1)。"""
-    rgb = arr.astype(np.float32) / 255.0
+    rgb = np.asarray(arr, dtype=np.uint8).astype(np.float32)
+    rgb *= 1.0 / 255.0
     r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
-    maxc = rgb.max(axis=2)
-    minc = rgb.min(axis=2)
+    maxc = np.maximum(np.maximum(r, g), b)
+    minc = np.minimum(np.minimum(r, g), b)
     delta = maxc - minc
 
-    h = np.zeros(maxc.shape, dtype=np.float32)
-    movable = delta > 1e-6
-    # 哪个通道最大，色相就从哪一段算；完全相等时是灰，色相取 0 即可
-    m = movable & (maxc == r)
-    h[m] = (((g[m] - b[m]) / delta[m]) % 6.0)
-    m = movable & (maxc == g)
-    h[m] = ((b[m] - r[m]) / delta[m]) + 2.0
-    m = movable & (maxc == b)
-    h[m] = ((r[m] - g[m]) / delta[m]) + 4.0
-    h /= 6.0
-
+    # 各通道最大时的候选色相；依次覆盖的顺序与旧实现一致（b > g > r）
+    nz = delta > 1e-6
+    safe_delta = np.where(nz, delta, 1.0)
+    h = np.where(maxc == r, ((g - b) / safe_delta) % 6.0, 0.0)
+    h = np.where(maxc == g, (b - r) / safe_delta + 2.0, h)
+    h = np.where(maxc == b, (r - g) / safe_delta + 4.0, h)
+    h = np.where(nz, h, 0.0)
+    h *= 1.0 / 6.0
     s = np.where(maxc > 1e-6, delta / np.maximum(maxc, 1e-6), 0.0)
-    return h.astype(np.float32), s.astype(np.float32), maxc
+    return h.astype(np.float32, copy=False), s.astype(np.float32, copy=False), maxc
 
 
 def _hsv_to_rgb(h, s, v):
-    """HSV → RGB(0~255)，返回 float32 数组（调用方负责截断）。"""
+    """HSV → RGB(0~255)，返回 float32 数组（调用方负责截断）。
+
+    用分段无分支公式：每个通道的偏移不同，避免逐区间生成布尔掩码。
+    """
     h = np.mod(h, 1.0) * 6.0
-    i = np.floor(h).astype(np.int8)
-    f = h - i
-    p = v * (1.0 - s)
-    q = v * (1.0 - f * s)
-    t = v * (1.0 - (1.0 - f) * s)
-    cases = [i == 0, i == 1, i == 2, i == 3, i == 4, i == 5]
-    r = np.select(cases, [v, q, p, p, t, v])
-    g = np.select(cases, [t, v, v, q, p, p])
-    b = np.select(cases, [p, p, t, v, v, q])
-    return np.stack([r, g, b], axis=2) * 255.0
+    vs = v * s
+    # 红通道偏移 0，绿通道 2/3，蓝通道 1/3（与 h 同单位：1 对应 60°）
+    pr = np.abs(h - 3.0)
+    pg = np.abs(np.mod(h + 4.0, 6.0) - 3.0)
+    pb = np.abs(np.mod(h + 2.0, 6.0) - 3.0)
+    out = np.empty(v.shape + (3,), dtype=np.float32)
+    out[:, :, 0] = v - vs * np.clip(2.0 - pr, 0.0, 1.0)
+    out[:, :, 1] = v - vs * np.clip(2.0 - pg, 0.0, 1.0)
+    out[:, :, 2] = v - vs * np.clip(2.0 - pb, 0.0, 1.0)
+    out *= 255.0
+    return out
 
 
 def _hue_weights(h, s):
@@ -125,10 +127,37 @@ def adjust_hsl(image: Image.Image, values=None) -> Image.Image:
     if not np.any(params):
         return image.copy()
 
-    # np.array 会复制像素，避免临时 PIL 对象被回收后数组指向失效内存
-    h, s, v = _rgb_to_hsv(np.array(image.convert("RGB")))
-    weights = _hue_weights(h, s)
-    total = weights.sum(axis=2)
+    rgb = np.asarray(image.convert("RGB"), dtype=np.uint8)
+    h, s, v = _rgb_to_hsv(rgb)
+    # 只计算真正有调整的颜色通道：常见只调 1~2 个颜色时能省掉大部分权重运算
+    active_indices = [i for i in range(len(HSL_CHANNELS)) if np.any(params[i])]
+    hue_deg = h * 360.0
+    sat_mask = np.clip((s - 0.02) / 0.10, 0.0, 1.0)
+    total = None
+    hue_acc = sat_acc = val_acc = None
+    for i in active_indices:
+        center = HSL_CHANNELS[i][2]
+        dist = np.abs(hue_deg - center)
+        dist = np.minimum(dist, 360.0 - dist)
+        weight = np.clip(1.0 - dist / HUE_SPAN, 0.0, 1.0)
+        weight *= sat_mask
+        if total is None:
+            total = weight
+        else:
+            total = total + weight
+        ph, ps, pv = (float(x) for x in params[i])
+        if ph:
+            term = weight * ph
+            hue_acc = term if hue_acc is None else hue_acc + term
+        if ps:
+            term = weight * ps
+            sat_acc = term if sat_acc is None else sat_acc + term
+        if pv:
+            term = weight * pv
+            val_acc = term if val_acc is None else val_acc + term
+
+    if total is None:
+        return image.copy()
     active = total > 1e-6
     if not np.any(active):
         return image.copy()
@@ -136,13 +165,18 @@ def adjust_hsl(image: Image.Image, values=None) -> Image.Image:
     # 每个像素按权重混合各区域的调整量；只调一个颜色时，
     # 交界处的像素自然只吃到你设定强度的一部分，不会有锯齿。
     safe_total = np.where(active, total, 1.0)
-    hue_delta = np.sum(weights * params[:, 0].astype(np.float32), axis=2) / safe_total
-    sat_delta = np.sum(weights * params[:, 1].astype(np.float32), axis=2) / safe_total
-    val_delta = np.sum(weights * params[:, 2].astype(np.float32), axis=2) / safe_total
-
-    new_h = np.where(active, h + hue_delta / 100.0 * MAX_HUE_SHIFT / 360.0, h)
-    new_s = np.where(active, s * (1.0 + sat_delta / 100.0), s)
-    new_v = np.where(active, v * (1.0 + val_delta / 100.0), v)
+    new_h = h
+    if hue_acc is not None:
+        hue_delta = hue_acc / safe_total
+        new_h = np.where(active, h + hue_delta / 100.0 * MAX_HUE_SHIFT / 360.0, h)
+    new_s = s
+    if sat_acc is not None:
+        sat_delta = sat_acc / safe_total
+        new_s = np.where(active, s * (1.0 + sat_delta / 100.0), s)
+    new_v = v
+    if val_acc is not None:
+        val_delta = val_acc / safe_total
+        new_v = np.where(active, v * (1.0 + val_delta / 100.0), v)
     out = _hsv_to_rgb(new_h, np.clip(new_s, 0, 1), np.clip(new_v, 0, 1))
     out = np.rint(np.clip(out, 0, 255)).astype(np.uint8)
     return Image.fromarray(out, "RGB")

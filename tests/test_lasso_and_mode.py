@@ -126,7 +126,8 @@ class MaskModeSwitchTest(unittest.TestCase):
         w = self.window
         self.assertEqual(self._combo_key(), "mouse")
         self.assertEqual(w._canvas.tool(), PhotoCanvas.TOOL_ZOOM)
-        self.assertTrue(w._zoom_toggle.isChecked())
+        # 画布上方不再有「自由缩放」开关按钮，鼠标模式由蒙版页的下拉框切换
+        self.assertFalse(hasattr(w, "_zoom_toggle"))
         self.assertEqual(w._canvas.cursor().shape(), Qt.OpenHandCursor)
 
     def test_combo_switches_between_mask_ai_and_mouse(self):
@@ -138,7 +139,6 @@ class MaskModeSwitchTest(unittest.TestCase):
         QApplication.processEvents()
         self.assertEqual(w._canvas.tool(), PhotoCanvas.TOOL_BRUSH)
         self.assertTrue(w._tool_buttons[PhotoCanvas.TOOL_BRUSH].isChecked())
-        self.assertFalse(w._zoom_toggle.isChecked())
         # 套索按钮被点选后切走再切回「蒙版」应恢复套索
         w._tool_buttons[PhotoCanvas.TOOL_LASSO].click()
         self.assertEqual(w._canvas.tool(), PhotoCanvas.TOOL_LASSO)
@@ -153,7 +153,6 @@ class MaskModeSwitchTest(unittest.TestCase):
         QApplication.processEvents()
         self.assertEqual(w._canvas.tool(), PhotoCanvas.TOOL_AI)
         self.assertTrue(w._tool_buttons[PhotoCanvas.TOOL_AI].isChecked())
-        self.assertFalse(w._zoom_toggle.isChecked())
 
     def test_tool_buttons_sync_combo(self):
         w = self.window
@@ -162,7 +161,9 @@ class MaskModeSwitchTest(unittest.TestCase):
         self.assertEqual(self._combo_key(), "ai")
         w._tool_buttons[PhotoCanvas.TOOL_BRUSH].click()
         self.assertEqual(self._combo_key(), "mask")
-        w._zoom_toggle.setChecked(True)
+        combo = w._mask_mode_combo
+        combo.setCurrentIndex(combo.findData("mouse"))
+        QApplication.processEvents()
         self.assertEqual(self._combo_key(), "mouse")
         self.assertEqual(w._canvas.tool(), PhotoCanvas.TOOL_ZOOM)
 
@@ -175,7 +176,6 @@ class MaskModeSwitchTest(unittest.TestCase):
         QApplication.processEvents()
         self.assertEqual(w._canvas.tool(), PhotoCanvas.TOOL_ZOOM)
         self.assertEqual(self._combo_key(), "mouse")
-        self.assertTrue(w._zoom_toggle.isChecked())
         self.assertFalse(w._tool_buttons[PhotoCanvas.TOOL_BRUSH].isChecked())
         self.assertEqual(w._canvas.cursor().shape(), Qt.OpenHandCursor)
 

@@ -42,7 +42,18 @@ class ReleaseHelperTest(unittest.TestCase):
         (dist / "AuroraMate.exe").write_bytes(b"MZ fake")
         for name in ("splash.png", "app_icon.png", "brand.json"):
             (dist / "_internal" / "resources" / name).write_bytes(b"x")
+        lensfun = dist / "_internal" / "resources" / "lensfun"
+        lensfun.mkdir()
+        (lensfun / "slr-canon.xml").write_bytes(b"<lensdatabase/>")
         return dist
+
+    def test_make_portable_zip_missing_lensfun(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            dist = self._make_fake_dist(tmp)
+            shutil.rmtree(dist / "_internal" / "resources" / "lensfun")
+            with self.assertRaises(FileNotFoundError):
+                release.make_portable_zip(dist, Path(tmp) / "x.zip")
 
     def test_make_portable_zip(self):
         with tempfile.TemporaryDirectory() as tmp:

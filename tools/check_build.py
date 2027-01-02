@@ -82,6 +82,9 @@ def check_dist(dist_dir: Path, skip_smoke: bool = False) -> list[str]:
     for rel in ("resources/splash.png", "resources/app_icon.png", "resources/brand.json"):
         if not (internal / rel).is_file():
             errors.append(f"缺少资源文件：_internal/{rel}")
+    lensfun_dir = internal / "resources" / "lensfun"
+    if not lensfun_dir.is_dir() or not list(lensfun_dir.glob("*.xml")):
+        errors.append(f"缺少内置镜头库：_internal/resources/lensfun/*.xml")
     brand_path = internal / "resources" / "brand.json"
     if brand_path.is_file():
         try:

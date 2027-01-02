@@ -3,7 +3,7 @@
 自动完成：
 1. 找到或创建 .venv 虚拟环境、找到 uv 包管理器
 2. 检测 NVIDIA 显卡，安装 GPU 版或 CPU 版 onnxruntime
-3. 下载 LaMa（AI 消除 / 扩图）、Real-ESRGAN x4plus（AI 超分）与 SCUNet（AI 降噪）模型并校验 SHA-256
+3. 下载 LaMa（AI 消除 / 扩图）、Real-ESRGAN x4plus（AI 超分）、SCUNet（AI 降噪）与 Depth Anything V2 Small（镜头模糊的景深估算）模型并校验 SHA-256
 4. 验证 CUDA 是否真的可用；不可用时自动退回 CPU 版并提示
 
 用法（双击根目录「一键启用 AI.bat」即可）：
@@ -29,7 +29,7 @@ VENV = os.path.join(ROOT, ".venv")
 PY_EXE = os.path.join(VENV, "Scripts", "python.exe")
 MIRROR = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
-# 三个 ONNX 模型的镜像地址与官方校验值
+# 四个 ONNX 模型的镜像地址与官方校验值
 MODELS = {
     "lama_fp32.onnx": {
         "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6",
@@ -53,6 +53,14 @@ MODELS = {
         "urls": [
             "https://hf-mirror.com/Rennart/RennartDenoise-onnx/resolve/main/denoise/scunet_color_real_psnr.onnx?download=true",
             "https://huggingface.co/Rennart/RennartDenoise-onnx/resolve/main/denoise/scunet_color_real_psnr.onnx?download=true",
+        ],
+    },
+    "depth_anything_v2_small.onnx": {
+        "sha256": "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c",
+        "size_mb": 95,
+        "urls": [
+            "https://hf-mirror.com/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx?download=true",
+            "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx?download=true",
         ],
     },
 }

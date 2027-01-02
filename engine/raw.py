@@ -175,7 +175,7 @@ def load_raw(path: str, params: Optional[RawParams] = None,
         from dataclasses import replace
         p = replace(p, demosaic="ahd")
 
-    # 曝光基准 +1 EV：真实线性数据（Blend 模式）整体偏暗约一档，
+    # 曝光基准 +1 EV：真实线性数据整体偏暗约一档，
     # 这是 LibRaw 未做 auto-scale 时的固有特性。基准 +1 EV 让画面亮度正常，
     # 用户的曝光补偿在此之上叠加。
     BASE_EV = 1.0
@@ -189,8 +189,11 @@ def load_raw(path: str, params: Optional[RawParams] = None,
             use_camera_wb=p.white_balance == "as_shot",
             use_auto_wb=p.white_balance == "auto",
             exp_shift=2.0 ** (BASE_EV + p.exposure),  # 线性空间曝光补偿
-            # Blend 输出真实线性 HDR，高光交给后面的 filmic 曲线压回，不会硬切。
-            highlight_mode=getattr(rawpy.HighlightMode, "Blend"),
+            # 用 Clip（传感器饱和处截到白）而不是 Blend：LibRaw 的 Blend 在
+            # 很多 Canon CR3 上会把整片过曝高光（亮窗、灯、天空）算成纯黑，
+            # 出现「很亮的区域变黑」；Clip 与相机直出 JPG 一致，高光过渡交给
+            # 后面的 filmic 曲线和高光压缩滑块处理。
+            highlight_mode=getattr(rawpy.HighlightMode, "Clip"),
         )
         # 去马赛克算法：未知名称回退 AHD，保证老配方/坏数据也能解码
         alg_name = _DEMOSAIC_ENUM.get(p.demosaic, "AHD")

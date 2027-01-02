@@ -50,7 +50,11 @@ class SliderWheelTests(unittest.TestCase):
         self.app.processEvents()
         self.w._tabs.setCurrentIndex(0)
         self.app.processEvents()
-        self.area = self.w.findChild(QScrollArea)
+        # 现在「调整」和「效果」页都在 QScrollArea 里，按内容精确取调整页的滚动区
+        self.area = next(
+            area for area in self.w.findChildren(QScrollArea)
+            if area.widget() is self.w._adjust_page
+        )
         self.slider = self.w._sliders["brightness"]
 
     def tearDown(self):
